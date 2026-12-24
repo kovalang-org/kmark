@@ -1,0 +1,887 @@
+import std::math
+
+// The spans of a block (md4c.c, "Processing Inlines", from `md_analyze_bracket`).
+
+// Pairs `[` and `]`. What a pair is can only be told with what follows it and what is in it, so
+// `resolve_brackets` does that, over the queue of `]` made here: from the inside out.
+fn (marks: mut Marks)->analyze_bracket(index: usize) {
+    let opener: ?usize = marks.openers[BRACKET_OPENERS]
+    if marks.list[index].can_open {
+        if opener != null {
+            marks.list[opener].has_nested = true
+        }
+        marks->push_opener(index)
+        return
+    }
+    if opener == null {
+        return
+    }
+    marks.openers[BRACKET_OPENERS] = marks.list[opener].chain
+    marks.list[opener].partner = index
+    marks.list[index].partner = opener
+    let last: ?usize = marks.last_closer
+    if last != null {
+        marks.list[last].chain = index
+    } else {
+        marks.first_closer = index
+    }
+    marks.last_closer = index
+}
+
+// The innermost opener, from `start` outwards, that is neither disabled nor paired already: a link
+// can take an opener away from its closer. Shortens the chain so that many closers don't each walk
+// over the same openers.
+fn (marks: mut Marks)->bracket_opener(start: usize) ?usize {
+    var found: ?usize = start
+    for let index = found {
+        let mark: Mark = marks.list[index]
+        if mark.char != DUMMY && !mark.paired {
+            break
+        }
+        found = mark.chain
+    }
+    var walked: ?usize = start
+    for let index = walked {
+        if index == found {
+            break
+        }
+        walked = marks.list[index].chain
+        marks.list[index].chain = found
+    }
+    return found
+}
+
+// The last link and the last image that `resolve_brackets` has found.
+struct LastResolved {
+    link: TextRange = TextRange{ start: 0, end: 0, .. },
+    image: TextRange = TextRange{ start: 0, end: 0, .. },
+}
+
+fn (last: LastResolved).rules_out(opener: Mark, closer: Mark) bool {
+    return (
+        // It would end in the parentheses after an inner one.
+        (opener.start < last.link.start && closer.end < last.link.end)
+        || (opener.start < last.image.start && closer.end < last.image.end)
+        // No link is in another, though it can be in an image.
+        || (opener.start < last.link.end && opener.char != '!')
+    )
+}
+
+// Resolves pairs of brackets as footnote references, wiki links, links or images.
+fn (context: mut Context)->resolve_brackets(text: String, lines: []Line) {
+    var last = LastResolved{ .. }
+    var next: ?usize = context.marks.first_closer
+    for let closer = next {
+        next = context.marks.list[closer].chain
+        if context.marks.list[closer].char == DUMMY {
+            continue
+        }
+        let opener: ?usize = context.marks->bracket_opener(context.marks.list[closer].partner)
+        if opener == null {
+            continue
+        }
+        context.marks.list[closer].partner = opener
+        let first: mut Mark = mut context.marks.list[opener]
+        first.partner = closer
+        first.paired = true
+        if first.char == '!' {
+            // Now it covers the `!` too.
+            first.start -= 1
+        }
+
+        // The next pair, which may be the label of this one or the outer brackets of a wiki link.
+        let next_opener: ?usize
+        if next != null && context.marks.list[next].char != DUMMY {
+            next_opener = context.marks->bracket_opener(context.marks.list[next].partner)
+        } else {
+            next_opener = null
+        }
+
+        if last.rules_out(context.marks.list[opener], context.marks.list[closer]) {
+            continue
+        }
+        if context->resolve_footnote_reference(text, opener, closer) {
+            last.link = context.marks.resolved_range(opener)
+            continue
+        }
+        if next != null && next_opener != null {
+            if context->resolve_wiki_link(text, lines, opener, closer, next_opener, next) {
+                last.link = context.marks.resolved_range(opener)
+                next = context.marks.list[next].chain
+                continue
+            }
+        }
+        if context->resolve_link(text, lines, opener, closer, next_opener, next) {
+            if context.marks.list[opener].char == '[' {
+                last.link = context.marks.resolved_range(opener)
+            } else {
+                last.image = context.marks.resolved_range(opener)
+            }
+            // A label that belongs to this link is none itself.
+            if next != null && context.marks.list[next].char == DUMMY {
+                next = context.marks.list[next].chain
+            }
+        }
+    }
+}
+
+fn (marks: Marks).resolved_range(opener: usize) TextRange {
+    let first: Mark = marks.list[opener]
+    return TextRange{ start: first.start, end: marks.list[first.partner].end, .. }
+}
+
+fn (marks: mut Marks)->resolve_bracket(opener: usize, closer: usize, detail: BracketDetail) {
+    marks.list[opener].detail = marks.details.len()
+    marks.details->push(detail)
+    marks->resolve_range(opener, closer)
+}
+
+// Resolves `[[target]]` or `[[target|label]]`.
+fn (context: mut Context)->resolve_wiki_link(
+    text: String,
+    lines: []Line,
+    opener: usize,
+    closer: usize,
+    outer_opener: usize,
+    outer_closer: usize,
+) bool {
+    if !context.options.wiki_links {
+        return false
+    }
+    let first: Mark = context.marks.list[opener]
+    let last: Mark = context.marks.list[closer]
+    let outer_first: Mark = context.marks.list[outer_opener]
+    let outer_last: Mark = context.marks.list[outer_closer]
+    if (
+        first.char != '['
+        || outer_first.char != '['
+        || outer_first.start + 1 != first.start
+        || outer_last.start != last.start + 1
+    ) {
+        return false
+    }
+
+    // The target has at most 100 bytes, so a `|` further on is of no use.
+    let target_start: usize = first.end
+    var target_end: usize = last.start
+    var delimiter: ?usize = null
+    var i: usize = opener + 1
+    for i < closer {
+        let mark: Mark = context.marks.list[i]
+        if mark.char == '|' && mark.size() == 1 && !mark.resolved {
+            delimiter = i
+            target_end = mark.start
+            break
+        }
+        if mark.char != DUMMY {
+            if mark.start > target_start + 100 {
+                break
+            }
+            if mark.opener {
+                i = mark.partner
+            }
+        }
+        i += 1
+    }
+    if target_end == target_start || target_end - target_start > 100 {
+        return false
+    }
+    for b in text[target_start..<target_end].bytes() {
+        if is_newline(b) {
+            return false
+        }
+    }
+
+    context.marks.list[opener].start = outer_first.start
+    context.marks.list[closer].end = outer_last.end
+    if delimiter != null {
+        let label_start: usize = context.marks.list[delimiter].end
+        if label_start < last.start {
+            context.marks->disable(opener + 1, delimiter)
+            context.marks.list[delimiter].resolved = true
+            context.marks.list[opener].end = target_end
+        } else {
+            // `[[target|]]` shows the target.
+            context.marks->disable(opener + 1, closer)
+            context.marks.list[closer].start = target_end
+        }
+    }
+    let target = TextRange{ start: target_start, end: target_end, .. }
+    context.marks->resolve_bracket(opener, closer, BracketDetail.WikiLink{ target: target })
+    if delimiter != null {
+        context->analyze_link_contents(text, lines, delimiter + 1, closer)
+    }
+    return true
+}
+
+// Resolves `[^label]`.
+fn (context: mut Context)->resolve_footnote_reference(
+    text: String,
+    opener: usize,
+    closer: usize,
+) bool {
+    let first: Mark = context.marks.list[opener]
+    if !context.options.footnotes || first.char != '[' || !has_at(text, first.end, "^") {
+        return false
+    }
+    let start: usize = first.end + 1
+    let end: ?usize = scan_footnote_label(text, start)
+    if end == null || end != context.marks.list[closer].start {
+        return false
+    }
+    let reference: ?FootnoteReference = context.footnotes->reference(text, text[start..<end])
+    if reference == null {
+        return false
+    }
+    let detail = BracketDetail.FootnoteReference{
+        reference: reference,
+        label: TextRange{ start: start, end: end, .. },
+    }
+    context.marks->resolve_bracket(opener, closer, detail)
+    return true
+}
+
+// Resolves a link or an image. If the next pair of brackets is its label, that is disabled.
+fn (context: mut Context)->resolve_link(
+    text: String,
+    lines: []Line,
+    opener: usize,
+    closer: usize,
+    next_opener: ?usize,
+    next_closer: ?usize,
+) bool {
+    let first: Mark = context.marks.list[opener]
+    let last: Mark = context.marks.list[closer]
+    var found: ?LinkAttributes = null
+    if (
+        next_opener != null
+        && next_closer != null
+        && context.marks.list[next_opener].start == last.end
+    ) {
+        let label: Mark = context.marks.list[next_opener]
+        let label_last: Mark = context.marks.list[next_closer]
+        if label_last.start > last.end + 1 {
+            // `[text][label]`
+            if !label.has_nested {
+                found = context->find_reference(text, lines, label.start, label_last.end)
+            }
+        } else if !first.has_nested {
+            // `[label][]`
+            found = context->find_reference(text, lines, first.start, last.end)
+        }
+        if found != null {
+            context.marks.list[closer].end = label_last.end
+            context.marks->disable(next_opener, next_closer + 1)
+        }
+    } else {
+        if has_at(text, last.end, "(") {
+            found = context->resolve_inline_link(text, lines, closer)
+        }
+        if found == null && !first.has_nested {
+            // `[label]`
+            found = context->find_reference(text, lines, first.start, last.end)
+        }
+    }
+    if found == null {
+        return false
+    }
+    context.marks->resolve_bracket(opener, closer, BracketDetail.Link{ attributes: found })
+    context->analyze_link_contents(text, lines, opener + 1, closer)
+    if context.options.permissive_autolinks() {
+        context.marks->disable_only_autolink(opener, closer)
+    }
+    return true
+}
+
+fn (context: mut Context)->find_reference(
+    text: String,
+    lines: []Line,
+    start: usize,
+    end: usize,
+) ?LinkAttributes {
+    return context.references->resolve_link_reference(
+        text,
+        lines,
+        start,
+        end,
+        mut context.marks.merged,
+    )
+}
+
+// The destination and title in the parentheses after the `]` at `closer`, which takes them in.
+fn (context: mut Context)->resolve_inline_link(
+    text: String,
+    lines: []Line,
+    closer: usize,
+) ?LinkAttributes {
+    let found: ?InlineLink = scan_inline_link_spec(
+        text,
+        lines,
+        context.marks.list[closer].end,
+        mut context.marks.merged,
+    )
+    if found == null {
+        return null
+    }
+    // The `)` must not be in what binds tighter, such as a code span.
+    var i: usize = closer + 1
+    for i < context.marks.list.len() {
+        let mark: Mark = context.marks.list[i]
+        if mark.start >= found.end {
+            break
+        }
+        if mark.opener && mark.resolved {
+            if context.marks.list[mark.partner].start >= found.end {
+                return null
+            }
+            i = mark.partner
+        }
+        i += 1
+    }
+    context.marks.list[closer].end = found.end
+    context.marks->disable(closer + 1, i)
+    return found.attributes
+}
+
+// If the text of a link is a plain autolink and nothing else, that is only text.
+// See https://github.com/mity/md4c/issues/152.
+fn (marks: mut Marks)->disable_only_autolink(opener: usize, closer: usize) {
+    var i: usize = opener + 1
+    for i < closer && marks.list[i].char == DUMMY {
+        i += 1
+    }
+    let first: Mark = marks.list[i]
+    if !first.resolved || first.start != marks.list[opener].end {
+        return
+    }
+    match first.char {
+        '@', ':', '.' => {
+            if marks.list[first.partner].end == marks.list[closer].start {
+                marks->disable(i, i + 1)
+                marks->disable(first.partner, first.partner + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+// Resolves the `&` at `index` with the next mark if they are an entity. Any mark but a `;` would
+// be a character that no entity has.
+fn (marks: mut Marks)->analyze_entity(text: String, index: usize) {
+    let closer: Mark = marks.list[index + 1]
+    if closer.char == ';' && scan_entity(text, marks.list[index].start, closer.end) != null {
+        marks->resolve_range(index, index + 1)
+        marks.list[index].end = closer.end
+    }
+}
+
+fn (context: mut Context)->analyze_table_cell_boundaries() {
+    for mark in context.marks.list {
+        if mark.resolved || mark.char != '|' {
+            continue
+        }
+        // With spoilers `||` is one, even in a table, unlike on GitHub.
+        if context.options.spoilers && mark.size() == 2 {
+            continue
+        }
+        for off in mark.start..<mark.end {
+            context.marks.cell_boundaries->push(off)
+        }
+    }
+}
+
+// Splits the last `size` bytes off a run of `*` or `_`. The new mark takes the place of a dummy.
+fn (marks: mut Marks)->split_emphasis(index: usize, size: usize) usize {
+    var part: Mark = marks.list[index]
+    let new_index: usize = index + part.size() - size
+    part.start = part.end - size
+    marks.list[index].end = part.start
+    marks.list[new_index] = part
+    return new_index
+}
+
+// The last opener that the run `closer` can close. By CommonMark's "rule of three", if one of the
+// two can both open and close, the sum of their sizes must not be a multiple of 3 unless both
+// sizes are.
+fn (marks: Marks).find_emphasis_opener(closer: Mark) ?usize {
+    var found: ?usize = null
+    var found_end: usize = 0
+    for can_close in [true, false] {
+        for size_mod_3 in 0..<u8(3) {
+            if (
+                (can_close || closer.can_open)
+                && size_mod_3 != 0
+                && size_mod_3 + closer.size_mod_3 == 3
+            ) {
+                continue
+            }
+            let top: ?usize = marks.openers[emphasis_stack(closer.char, can_close, size_mod_3)]
+            if top != null && marks.list[top].end > found_end {
+                found = top
+                found_end = marks.list[top].end
+            }
+        }
+    }
+    return found
+}
+
+fn (marks: mut Marks)->analyze_emphasis(index: usize) {
+    let mark: Mark = marks.list[index]
+    if mark.can_close {
+        let found: ?usize = marks.find_emphasis_opener(mark)
+        if found != null {
+            var opener: usize = found
+            let opener_size: usize = marks.list[found].size()
+            if opener_size > mark.size() {
+                // What is left of the opener stays in its stack.
+                opener = marks->split_emphasis(found, mark.size())
+            } else if opener_size < mark.size() {
+                marks->split_emphasis(index, mark.size() - opener_size)
+            }
+            marks->pop_openers(opener)
+            marks->resolve_range(opener, index)
+            return
+        }
+    }
+    if mark.can_open {
+        marks->push_opener(index)
+    }
+}
+
+// For the spans whose openers and closers all have one size.
+fn (marks: mut Marks)->analyze_generic(index: usize) {
+    let mark: Mark = marks.list[index]
+    if mark.can_close {
+        let opener: ?usize = marks.openers[mark.opener_stack()]
+        if opener != null {
+            marks->pop_openers(opener)
+            marks->resolve_range(opener, index)
+            return
+        }
+    }
+    if mark.can_open {
+        marks->push_opener(index)
+    }
+}
+
+fn (marks: mut Marks)->analyze_dollar(index: usize) {
+    let mark: Mark = marks.list[index]
+    let opener: ?usize = marks.openers[DOLLAR_OPENERS]
+    if mark.can_close && opener != null && marks.list[opener].size() == mark.size() {
+        // Math holds no other spans, and none of the earlier openers can be of use.
+        marks->pop_openers(opener)
+        marks->disable(opener + 1, index)
+        marks->resolve_range(opener, index)
+        marks.openers[DOLLAR_OPENERS] = null
+        return
+    }
+    if mark.can_open {
+        marks->push_opener(index)
+    }
+}
+
+// The analyses in order of precedence.
+enum Analysis {
+    Brackets,
+    Spans,
+    // Last, since they reach beyond their marks. They must not cross what is resolved.
+    Autolinks,
+}
+
+fn (marks: Marks).takes_part(char: u8, analysis: Analysis) bool {
+    match analysis {
+        Analysis.Brackets => return char == '[' || char == ']' || char == '!'
+        Analysis.Spans => return marks.span_chars.members[usize(char)]
+        Analysis.Autolinks => return marks.autolink_chars.members[usize(char)]
+    }
+}
+
+fn (context: mut Context)->analyze_marks(
+    text: String,
+    lines: []Line,
+    start: usize,
+    end: usize,
+    analysis: Analysis,
+) {
+    var last_end: usize = lines[0].start
+    var i: usize = start
+    for i < end {
+        let mark: Mark = context.marks.list[i]
+        if mark.resolved {
+            if mark.opener && !context.marks.is_searched_inside(mark.char, analysis) {
+                i = mark.partner
+            }
+            i += 1
+            continue
+        }
+        // An earlier mark may have grown over it.
+        if !context.marks.takes_part(mark.char, analysis) || mark.start < last_end {
+            i += 1
+            continue
+        }
+        match mark.char {
+            '[', '!', ']' => context.marks->analyze_bracket(i)
+            '&' => context.marks->analyze_entity(text, i)
+            '*', '_' => context.marks->analyze_emphasis(i)
+            '$' => context.marks->analyze_dollar(i)
+            '.', ':', '@' => context->analyze_permissive_autolink(text, i)
+            '|' => {
+                // Other sizes are there for tables and wiki links.
+                if mark.size() == 2 {
+                    context.marks->analyze_generic(i)
+                }
+            }
+            _ => context.marks->analyze_generic(i)
+        }
+        let analyzed: Mark = context.marks.list[i]
+        if analyzed.resolved {
+            if analyzed.opener {
+                last_end = context.marks.list[analyzed.partner].end
+            } else {
+                last_end = analyzed.end
+            }
+        }
+        i += 1
+    }
+}
+
+// Plain autolinks can be in emphasis and the like. Else, what is in a resolved span is done with.
+fn (marks: Marks).is_searched_inside(char: u8, analysis: Analysis) bool {
+    match analysis {
+        Analysis.Autolinks => return marks.span_chars.members[usize(char)]
+        Analysis.Brackets, Analysis.Spans => return false
+    }
+}
+
+// Fills `context.marks` for the text in `lines`. In table mode, one line that is a table's row, it
+// only resolves what binds tighter than a cell and finds the cells' boundaries.
+fn (context: mut Context)->analyze_inlines(text: String, lines: []Line, table_mode: bool) {
+    context.marks.list->clear()
+    context.marks.details->clear()
+    context.marks.merged->clear()
+    if table_mode {
+        context.marks.cell_boundaries->clear()
+    }
+    context.marks.has_brackets = false
+    context->collect_marks(text, lines, table_mode)
+    if context.marks.list.len() == 1 {
+        // Only the one after the text.
+        return
+    }
+
+    if context.marks.has_brackets {
+        context->analyze_marks(text, lines, 0, context.marks.list.len(), Analysis.Brackets)
+        context->resolve_brackets(text, lines)
+        context.marks.openers[BRACKET_OPENERS] = null
+        context.marks.first_closer = null
+        context.marks.last_closer = null
+    }
+
+    if table_mode {
+        context->analyze_table_cell_boundaries()
+        return
+    }
+    context->analyze_link_contents(text, lines, 0, context.marks.list.len())
+}
+
+// Resolves everything but brackets among the marks from `start` to `end`.
+fn (context: mut Context)->analyze_link_contents(
+    text: String,
+    lines: []Line,
+    start: usize,
+    end: usize,
+) {
+    context->analyze_marks(text, lines, start, end, Analysis.Spans)
+    if context.options.permissive_autolinks() {
+        context->analyze_marks(text, lines, start, end, Analysis.Autolinks)
+    }
+    context.marks->clear_openers()
+}
+
+fn (parser: mut Parser<H>)->send_span(enter: bool, span: Span) !Stopped {
+    if enter {
+        try parser.handler->enter_span(span)
+    } else {
+        try parser.handler->leave_span(span)
+    }
+}
+
+// Enters or leaves the span of the pair of brackets that `opener` opens.
+fn (parser: mut Parser<H>)->enter_leave_bracket(text: String, opener: Mark, enter: bool) !Stopped {
+    let detail: BracketDetail = parser.context.marks.details[opener.detail]
+    match detail {
+        BracketDetail.Link => {
+            let to: TextRange = detail.attributes.destination
+            let named: TextRange = detail.attributes.title
+            let destination = Attribute{ raw: text[to.start..<to.end], .. }
+            let title_source: String = named.source_in(parser.context.marks.merged) ?? text
+            let title = Attribute{ raw: title_source[named.start..<named.end], .. }
+            if opener.char == '!' {
+                if enter {
+                    try parser.handler->enter_span(Span.Image{ source: destination, title: title })
+                } else {
+                    try parser.handler->leave_span(Span.Image{ source: destination, title: title })
+                }
+            } else {
+                if enter {
+                    try parser.handler->enter_span(
+                        Span.Link{ destination: destination, title: title, autolink: false },
+                    )
+                } else {
+                    try parser.handler->leave_span(
+                        Span.Link{ destination: destination, title: title, autolink: false },
+                    )
+                }
+            }
+        }
+        BracketDetail.WikiLink => {
+            let target = Attribute{ raw: text[detail.target.start..<detail.target.end], .. }
+            try parser->send_span(enter, Span.WikiLink{ target: target })
+        }
+        BracketDetail.FootnoteReference => {
+            let label = Attribute{ raw: text[detail.label.start..<detail.label.end], .. }
+            let id: usize = detail.reference.id
+            let reference: usize = detail.reference.reference
+            try parser.handler->enter_span(
+                Span.FootnoteReference{ id: id, reference: reference, label: label },
+            )
+            try parser.handler->leave_span(
+                Span.FootnoteReference{ id: id, reference: reference, label: label },
+            )
+        }
+    }
+}
+
+fn (parser: mut Parser<H>)->enter_leave_autolink(text: String, opener: Mark, enter: bool) !Stopped {
+    let shown: String = text[opener.end..<parser.context.marks.list[opener.partner].start]
+    let prefix: String
+    if opener.char == '.' {
+        prefix = "http://"
+    } else if opener.missing_mailto {
+        prefix = "mailto:"
+    } else {
+        prefix = ""
+    }
+    let raw: String
+    if prefix.len() > 0 {
+        parser.context.buffer->clear()
+        parser.context.buffer->append(prefix)
+        parser.context.buffer->append(shown)
+        raw = parser.context.buffer
+    } else {
+        raw = shown
+    }
+    let destination = Attribute{ raw: raw, literal_backslashes: true }
+    let title = Attribute{ raw: "", .. }
+    if enter {
+        try parser.handler->enter_span(
+            Span.Link{ destination: destination, title: title, autolink: true },
+        )
+    } else {
+        try parser.handler->leave_span(
+            Span.Link{ destination: destination, title: title, autolink: true },
+        )
+    }
+}
+
+// Enters or leaves the spans of a run of `*` or `_`: one `Strong` for each two, and `Emphasis`,
+// on the outside, for an odd one.
+fn (parser: mut Parser<H>)->enter_leave_emphasis(mark: Mark) !Stopped {
+    let odd: bool = mark.size() % 2 == 1
+    if mark.opener {
+        if odd {
+            try parser.handler->enter_span(Span.Emphasis)
+        }
+        for _ in 0..<(mark.size() / 2) {
+            try parser.handler->enter_span(Span.Strong)
+        }
+    } else {
+        for _ in 0..<(mark.size() / 2) {
+            try parser.handler->leave_span(Span.Strong)
+        }
+        if odd {
+            try parser.handler->leave_span(Span.Emphasis)
+        }
+    }
+}
+
+// The span of a mark whose character and size say it all.
+fn (mark: Mark).span(options: Options) Span {
+    match mark.char {
+        '`' => return Span.Code
+        '~' => {
+            if mark.size() == 1 && options.subscripts {
+                return Span.Subscript
+            }
+            return Span.Strikethrough
+        }
+        '^' => return Span.Superscript
+        '|' => return Span.Spoiler
+        '=' => return Span.Highlight
+        '+' => return Span.Insert
+        '$' => {
+            if mark.size() == 1 {
+                return Span.Math
+            }
+            return Span.DisplayMath
+        }
+        _ => panic("a mark that is no span of its own")
+    }
+}
+
+// Sends the text in `lines` to the handler, by the marks that `analyze_inlines` left.
+fn (parser: mut Parser<H>)->process_inlines(text: String, lines: []Line) !Stopped {
+    let end: usize = lines[lines.len() - 1].end
+    var line_index: usize = 0
+    var line: Line = lines[0]
+    var off: usize = line.start
+    var kind: TextKind = TextKind.Normal
+    var enforce_hard_break = false
+    // From `off` to here is nothing that HTML escapes. Behind `off` it is out of date. `off` only
+    // grows, so one search serves all the texts up to the next such byte.
+    var next_escape: usize = 0
+    // There is always a resolved mark ahead: the last one, after the text.
+    var index: usize = parser.context.marks.next_resolved(0, 0)
+    for {
+        let mark: Mark = parser.context.marks.list[index]
+        let stop: usize = math::min(line.end, mark.start)
+        if stop > off {
+            if next_escape < off {
+                next_escape = parser.context.html_escapes.find(text, off, end)
+            }
+            try parser.handler->text(kind, text[off..<stop], next_escape >= stop)
+            off = stop
+        }
+
+        if off >= mark.start {
+            var mark_end: usize = mark.end
+            match mark.char {
+                '\\' => {
+                    if is_newline(text[mark.start + 1]) {
+                        enforce_hard_break = true
+                    } else {
+                        try parser->send_text(kind, text[(mark.start + 1)..<(mark.start + 2)])
+                    }
+                }
+                // md4c drops a run that starts with other whitespace.
+                ' ' => try parser->send_text(kind, " ")
+                '*' => try parser->enter_leave_emphasis(mark)
+                '_' => {
+                    if parser.context.options.underline {
+                        for _ in 0..<mark.size() {
+                            try parser->send_span(mark.opener, Span.Underline)
+                        }
+                    } else {
+                        try parser->enter_leave_emphasis(mark)
+                    }
+                }
+                '`', '$', '~', '^', '=', '+', '|' => {
+                    // One `|` alone is between the target and the label of a wiki link.
+                    if mark.char != '|' || mark.size() == 2 {
+                        try parser->send_span(mark.opener, mark.span(parser.context.options))
+                    }
+                    if mark.char == '`' || mark.char == '$' {
+                        if !mark.opener {
+                            kind = TextKind.Normal
+                        } else if mark.char == '`' {
+                            kind = TextKind.Code
+                        } else {
+                            kind = TextKind.Math
+                        }
+                    }
+                }
+                '[', '!' => {
+                    try parser->enter_leave_bracket(text, mark, true)
+                    let detail: BracketDetail = parser.context.marks.details[mark.detail]
+                    match detail {
+                        // Its label isn't text.
+                        BracketDetail.FootnoteReference => {
+                            mark_end = parser.context.marks.list[mark.partner].end
+                        }
+                        _ => {}
+                    }
+                }
+                ']' => {
+                    let opener: Mark = parser.context.marks.list[mark.partner]
+                    try parser->enter_leave_bracket(text, opener, false)
+                    // The destination, title or label may take several lines.
+                    for mark.end > line.end {
+                        line_index += 1
+                        line = lines[line_index]
+                    }
+                }
+                '<', '>', '@', ':', '.' => {
+                    if mark.char == '<' && !mark.autolink {
+                        kind = TextKind.Html
+                    } else if mark.char == '>' && !mark.autolink {
+                        kind = TextKind.Normal
+                    } else if mark.opener {
+                        parser.context.marks.list[mark.partner].entered = true
+                        try parser->enter_leave_autolink(text, mark, true)
+                    } else if mark.entered {
+                        let opener: Mark = parser.context.marks.list[mark.partner]
+                        try parser->enter_leave_autolink(text, opener, false)
+                    }
+                }
+                '&' => try parser->send_text(TextKind.Entity, text[mark.start..<mark.end])
+                '\0' => try parser->send_text(TextKind.Nul, text[mark.start..<mark.end])
+                END_MARK => return
+                _ => {}
+            }
+            off = mark_end
+            index = parser.context.marks.next_resolved(index + 1, off)
+        }
+
+        if off < line.end {
+            continue
+        }
+        if off >= end {
+            break
+        }
+        match kind {
+            TextKind.Code, TextKind.Math => {
+                // The blanks at the end of the line belong to the code, and the line ending is
+                // a space.
+                let blanks_end: usize = skip_blanks(text, off, text.len())
+                try parser->send_text(kind, text[off..<blanks_end])
+                off = blanks_end
+                if off < parser.context.marks.list[index].start && is_newline(text[off]) {
+                    try parser->send_text(kind, " ")
+                }
+            }
+            TextKind.Html => {
+                try parser->send_text(kind, text[off..<skip_blanks(text, off, end)])
+                try parser->send_text(kind, "\n")
+            }
+            _ => {
+                var break_kind: TextKind = TextKind.SoftBreak
+                if enforce_hard_break || parser.context.options.hard_soft_breaks {
+                    break_kind = TextKind.HardBreak
+                } else {
+                    off = skip_blanks(text, off, text.len())
+                    if (
+                        off >= line.end + 2
+                        && text[(off - 2)..<off] == "  "
+                        && is_newline(text[off])
+                    ) {
+                        break_kind = TextKind.HardBreak
+                    }
+                }
+                try parser->send_text(break_kind, "\n")
+            }
+        }
+        line_index += 1
+        line = lines[line_index]
+        off = math::max(off, line.start)
+        enforce_hard_break = false
+    }
+}
+
+// The first resolved mark from `index` on that doesn't start before `off`.
+fn (marks: Marks).next_resolved(index: usize, off: usize) usize {
+    var i: usize = index
+    for !marks.list[i].resolved || marks.list[i].start < off {
+        i += 1
+    }
+    return i
+}

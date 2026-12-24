@@ -1,0 +1,464 @@
+import std::math
+
+// Blocks (md4c.c, "Processing Block" and "Grouping Lines into Blocks").
+
+// A leaf block with its lines in `Context.lines`, the start of a container, or the end of one.
+// A document can have one for each byte or two, so it is small, and its numbers have 32 bits: more
+// lines than that are a panic.
+struct BlockRecord {
+    kind: BlockKind,
+    first_line: u32,
+    line_count: u32 = 0,
+}
+
+enum BlockKind {
+    Quote,
+    UnorderedList {
+        marker: u8,
+        loose: bool,
+    },
+    OrderedList {
+        start: u32,
+        delimiter: u8,
+        loose: bool,
+    },
+    // Where the task's mark is in the text, or 0 for an item that is no task.
+    ListItem {
+        task_offset: usize,
+    },
+    Admonition {
+        kind: AdmonitionKind,
+    },
+    // Of the innermost container.
+    End,
+    ThematicBreak,
+    Heading {
+        level: u8,
+        setext: bool,
+    },
+    Code {
+        fenced: bool,
+    },
+    Html,
+    Paragraph,
+    // 16 bits, as in md4c, whose tables of 65536 columns and more have too few in the output.
+    Table {
+        columns: u16,
+    },
+    BlankLines {
+        count: u16,
+    },
+}
+
+struct Container {
+    // The list's bullet or delimiter, or `>`.
+    char: u8,
+    // As in `BlockKind.ListItem`.
+    task_offset: usize = 0,
+    admonition: ?AdmonitionKind = null,
+    start: u32 = 0,
+    mark_indent: usize,
+    contents_indent: usize,
+    // Where the list starts in `Context.blocks`, and how many there were once its current item
+    // had started.
+    list_block: usize = 0,
+    item_block_end: usize = 0,
+    item_has_content: bool = false,
+}
+
+fn (parser: mut Parser<H>)->process_normal_block_contents(text: String, lines: []Line) !Stopped {
+    parser.context->analyze_inlines(text, lines, false)
+    try parser->process_inlines(text, lines)
+}
+
+const INDENT_CHUNK: String = "                "
+
+fn (parser: mut Parser<H>)->process_verbatim_block_contents(
+    text: String,
+    kind: TextKind,
+    lines: []Line,
+) !Stopped {
+    var i: usize = 0
+    for i < lines.len() {
+        let line: Line = lines[i]
+        var indent: usize = line.indent
+        for indent > INDENT_CHUNK.len() {
+            try parser->send_text(kind, INDENT_CHUNK)
+            indent -= INDENT_CHUNK.len()
+        }
+        try parser->send_text(kind, INDENT_CHUNK[..<indent])
+
+        // The lines after it that follow in the text too, with nothing taken off, go with it.
+        var end: usize = line.end
+        i += 1
+        for i < lines.len() && follows(text, end, lines[i]) {
+            end = lines[i].end
+            i += 1
+        }
+        let has_newline: bool = has_at(text, end, "\n")
+        if has_newline {
+            end += 1
+        }
+        if parser.context.has_nul {
+            try parser->send_text_with_nuls(kind, text[line.start..<end])
+        } else {
+            try parser->send_text(kind, text[line.start..<end])
+        }
+        if !has_newline {
+            try parser->send_text(kind, "\n")
+        }
+    }
+}
+
+// Whether nothing but a `\n` is between `end`, where a line ends, and the start of `line`.
+fn follows(text: String, end: usize, line: Line) bool {
+    return line.start == end + 1 && line.indent == 0 && text[end] == '\n'
+}
+
+fn is_verbatim_line_blank(text: String, line: Line) bool {
+    return skip_blanks(text, line.start, line.end) == line.end
+}
+
+fn (parser: mut Parser<H>)->process_code_block_contents(
+    text: String,
+    fenced: bool,
+    lines: []Line,
+) !Stopped {
+    var first: usize = 0
+    var end: usize = lines.len()
+    if fenced {
+        // The opening fence. The closing one is no line of the block.
+        first = 1
+    } else {
+        for first < end && is_verbatim_line_blank(text, lines[first]) {
+            first += 1
+        }
+        for first < end && is_verbatim_line_blank(text, lines[end - 1]) {
+            end -= 1
+        }
+    }
+    try parser->process_verbatim_block_contents(text, TextKind.Code, lines[first..<end])
+}
+
+// The info string of a fence, without the spaces around it.
+fn fence_info(text: String, fence: Line) String in text {
+    var start: usize = skip_byte(text, fence.start, fence.end, text[fence.start])
+    start = skip_byte(text, start, fence.end, ' ')
+    var end: usize = fence.end
+    for end > start && text[end - 1] == ' ' {
+        end -= 1
+    }
+    return text[start..<end]
+}
+
+fn first_word(info: String) String in info {
+    var end: usize = 0
+    for end < info.len() && !is_whitespace(info[end]) {
+        end += 1
+    }
+    return info[..<end]
+}
+
+// Whether a table would have many more cells than its text has characters, which makes the output
+// quadratic in the input. See https://github.com/mity/md4c/issues/345.
+fn is_table_too_sparse(columns: usize, lines: []Line) bool {
+    let rows: usize = lines.len()
+    if columns <= 32 || rows <= 4096 / columns {
+        return false
+    }
+    var size: usize = rows
+    for line in lines {
+        size += line.end - line.start
+    }
+    return size / columns < rows / 4
+}
+
+fn (parser: mut Parser<H>)->process_leaf_block(
+    text: String,
+    kind: BlockKind,
+    lines: []Line,
+    in_tight_list: bool,
+) !Stopped {
+    match kind {
+        BlockKind.ThematicBreak => {
+            try parser.handler->enter_block(Block.ThematicBreak)
+            try parser.handler->leave_block(Block.ThematicBreak)
+        }
+        BlockKind.BlankLines => {
+            let block = Block.BlankLines{ count: usize(kind.count) }
+            try parser.handler->enter_block(block)
+            try parser.handler->leave_block(block)
+        }
+        BlockKind.Heading => {
+            let block = Block.Heading{ level: kind.level }
+            try parser.handler->enter_block(block)
+            try parser->process_normal_block_contents(text, lines)
+            try parser.handler->leave_block(block)
+        }
+        BlockKind.Code => {
+            let fence: ?u8
+            let info: String
+            if kind.fenced {
+                fence = text[lines[0].start]
+                info = fence_info(text, lines[0])
+            } else {
+                fence = null
+                info = ""
+            }
+            let whole = Attribute{ raw: info, .. }
+            let language = Attribute{ raw: first_word(info), .. }
+            try parser.handler->enter_block(
+                Block.CodeBlock{ info: whole, language: language, fence: fence },
+            )
+            try parser->process_code_block_contents(text, kind.fenced, lines)
+            try parser.handler->leave_block(
+                Block.CodeBlock{ info: whole, language: language, fence: fence },
+            )
+        }
+        BlockKind.Html => {
+            try parser.handler->enter_block(Block.HtmlBlock)
+            try parser->process_verbatim_block_contents(text, TextKind.Html, lines)
+            try parser.handler->leave_block(Block.HtmlBlock)
+        }
+        BlockKind.Table => {
+            let columns = usize(kind.columns)
+            if is_table_too_sparse(columns, lines) {
+                try parser->process_paragraph(text, lines, in_tight_list)
+                return
+            }
+            let block = Block.Table{ columns: columns, head_rows: 1, body_rows: lines.len() - 2 }
+            try parser.handler->enter_block(block)
+            try parser->process_table_block_contents(text, columns, lines)
+            try parser.handler->leave_block(block)
+        }
+        _ => try parser->process_paragraph(text, lines, in_tight_list)
+    }
+}
+
+fn (parser: mut Parser<H>)->process_paragraph(
+    text: String,
+    lines: []Line,
+    in_tight_list: bool,
+) !Stopped {
+    if in_tight_list {
+        try parser->process_normal_block_contents(text, lines)
+        return
+    }
+    try parser.handler->enter_block(Block.Paragraph)
+    try parser->process_normal_block_contents(text, lines)
+    try parser.handler->leave_block(Block.Paragraph)
+}
+
+// The event of a container.
+fn (kind: BlockKind).container_block(text: String) Block {
+    match kind {
+        BlockKind.Quote => return Block.Quote
+        BlockKind.UnorderedList => {
+            return Block.UnorderedList{ tight: !kind.loose, marker: kind.marker }
+        }
+        BlockKind.OrderedList => {
+            return Block.OrderedList{
+                start: kind.start,
+                tight: !kind.loose,
+                delimiter: kind.delimiter,
+            }
+        }
+        BlockKind.ListItem => {
+            if kind.task_offset == 0 {
+                return Block.ListItem{ task: null }
+            }
+            let task = Task{ mark: text[kind.task_offset], offset: kind.task_offset }
+            return Block.ListItem{ task: task }
+        }
+        BlockKind.Admonition => return Block.Admonition{ kind: kind.kind }
+        _ => panic("not a container")
+    }
+}
+
+// Whether the innermost of the open containers is an item of a tight list. A quote in one is not.
+fn is_in_tight_list(open: []BlockKind) bool {
+    if open.len() < 2 {
+        return false
+    }
+    // An item is always right inside its list.
+    let list: BlockKind = open[open.len() - 2]
+    match open[open.len() - 1] {
+        BlockKind.ListItem => {}
+        _ => return false
+    }
+    match list {
+        BlockKind.UnorderedList => return !list.loose
+        BlockKind.OrderedList => return !list.loose
+        _ => return false
+    }
+}
+
+// Sends up to `count` more blocks: leaves, starts of containers and ends.
+fn (parser: mut Parser<H>)->process_blocks(
+    text: String,
+    sending: mut Sending,
+    count: usize,
+) !Stopped {
+    let first: usize = sending.next_block
+    let end: usize = first + math::min(count, sending.blocks.len() - first)
+    sending.next_block = end
+    for record in sending.blocks[first..<end] {
+        match record.kind {
+            BlockKind.End => {
+                let open: []BlockKind = sending.open
+                try parser.handler->leave_block(open[open.len() - 1].container_block(text))
+                sending.open->pop()
+            }
+            BlockKind.Quote,
+            BlockKind.UnorderedList,
+            BlockKind.OrderedList,
+            BlockKind.ListItem,
+            BlockKind.Admonition => {
+                try parser.handler->enter_block(record.kind.container_block(text))
+                sending.open->push(record.kind)
+            }
+            _ => {
+                let first_line = usize(record.first_line)
+                try parser->process_leaf_block(
+                    text,
+                    record.kind,
+                    sending.lines[first_line..<(first_line + usize(record.line_count))],
+                    is_in_tight_list(sending.open),
+                )
+            }
+        }
+    }
+}
+
+fn (context: mut Context)->push_block(kind: BlockKind) {
+    context.blocks->push(BlockRecord{ kind: kind, first_line: u32(context.lines.len()), .. })
+}
+
+fn (context: mut Context)->start_new_block(line: LineAnalysis) {
+    match line.kind {
+        LineKind.ThematicBreak => context->push_block(BlockKind.ThematicBreak)
+        LineKind.AtxHeading => {
+            context->push_block(BlockKind.Heading{ level: line.level, setext: false })
+        }
+        LineKind.FencedCode => context->push_block(BlockKind.Code{ fenced: true })
+        LineKind.IndentedCode => context->push_block(BlockKind.Code{ fenced: false })
+        LineKind.Text => context->push_block(BlockKind.Paragraph)
+        LineKind.Html => context->push_block(BlockKind.Html)
+        _ => panic("a line that starts no block")
+    }
+    context.has_open_block = true
+}
+
+// Takes the link reference and footnote definitions off the start of the open block, whose lines
+// are text. Where nothing else is left, the block goes.
+fn (context: mut Context)->consume_link_reference_definitions(text: String) {
+    let block: BlockRecord = context.blocks[context.blocks.len() - 1]
+    let lines: []Line = context.lines[usize(block.first_line)..]
+    var n: usize = 0
+    for n < lines.len() {
+        var consumed: usize = 0
+        // First, since `[^label]: text` could be a link reference definition too.
+        if context.options.footnotes && has_at(text, lines[n].start, "[^") {
+            consumed = context.footnotes->take_footnote_definition(text, lines[n..])
+        }
+        if consumed == 0 {
+            consumed = context.references->take_link_reference_definition(text, lines[n..])
+        }
+        if consumed == 0 {
+            break
+        }
+        n += consumed
+    }
+    if n == 0 {
+        return
+    }
+
+    // The line after the definitions is no longer in a paragraph, where `---` had another
+    // meaning. See https://github.com/mity/md4c/issues/414.
+    let thematic_break: bool = n < lines.len() && scan_thematic_break(text, lines[n].start).found
+    if thematic_break {
+        n += 1
+    }
+
+    if n == lines.len() {
+        context.lines->keep_first(usize(block.first_line))
+        context.blocks->pop()
+        context.has_open_block = false
+        if thematic_break {
+            context->push_block(BlockKind.ThematicBreak)
+        }
+        return
+    }
+    let last: usize = context.blocks.len() - 1
+    context.blocks[last].first_line += u32.wrap(n)
+    context.blocks[last].line_count -= u32.wrap(n)
+    if thematic_break {
+        context.blocks->insert_at(
+            last,
+            BlockRecord{ kind: BlockKind.ThematicBreak, first_line: block.first_line, .. },
+        )
+    }
+}
+
+// Closes the open leaf block. Only the underline of a heading of nothing but definitions stays
+// open, as a paragraph.
+fn (context: mut Context)->end_current_block(text: String) {
+    if !context.has_open_block {
+        return
+    }
+    // Not when the lines come: a definition can take several.
+    let first: BlockRecord = context.blocks[context.blocks.len() - 1]
+    if first.kind.can_start_with_definition() {
+        if has_at(text, context.lines[usize(first.first_line)].start, "[") {
+            context->consume_link_reference_definitions(text)
+            if !context.has_open_block {
+                return
+            }
+        }
+    }
+    let last: mut BlockRecord = mut context.blocks[context.blocks.len() - 1]
+    if last.kind.is_setext_heading() {
+        if last.line_count == 1 {
+            last.kind = BlockKind.Paragraph
+            return
+        }
+        // The underline.
+        last.line_count -= 1
+        context.lines->pop()
+    }
+    context.has_open_block = false
+}
+
+fn (kind: BlockKind).is_setext_heading() bool {
+    match kind {
+        BlockKind.Heading => return kind.setext
+        _ => return false
+    }
+}
+
+fn (kind: BlockKind).can_start_with_definition() bool {
+    match kind {
+        BlockKind.Paragraph => return true
+        _ => return kind.is_setext_heading()
+    }
+}
+
+fn (context: mut Context)->add_line_into_current_block(line: LineAnalysis) {
+    context.lines->push(Line{ start: line.start, end: line.end, indent: line.indent })
+    let last: usize = context.blocks.len() - 1
+    context.blocks[last].line_count += 1
+}
+
+fn (context: mut Context)->flush_blank_lines() {
+    if context.blank_lines > 0 {
+        context->push_block(BlockKind.BlankLines{ count: u16.wrap(context.blank_lines) })
+        context.blank_lines = 0
+    }
+}
+
+// Adds the start of a container, or an end.
+fn (context: mut Context)->push_container_block(text: String, kind: BlockKind) {
+    context->flush_blank_lines()
+    context->end_current_block(text)
+    context->push_block(kind)
+}

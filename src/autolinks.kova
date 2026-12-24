@@ -1,0 +1,430 @@
+import std::ascii
+
+// Autolinks, in `<…>` and plain (md4c.c, `md_is_autolink…` and `md_analyze_permissive_autolink…`).
+
+struct Autolink {
+    // After the `>`.
+    end: usize,
+    missing_mailto: bool,
+}
+
+// The autolink that starts with the `<` at `off`, or null.
+fn scan_autolink(text: String, off: usize, max_end: usize) ?Autolink {
+    let uri_end: ?usize = scan_autolink_uri(text, off, max_end)
+    if uri_end != null {
+        return Autolink{ end: uri_end, missing_mailto: false }
+    }
+    let email_end: ?usize = scan_autolink_email(text, off, max_end)
+    if email_end != null {
+        return Autolink{ end: email_end, missing_mailto: true }
+    }
+    return null
+}
+
+fn scan_autolink_uri(text: String, start: usize, max_end: usize) ?usize {
+    var off: usize = start + 1
+    if off >= max_end || !is_alphanumeric(text[off]) {
+        return null
+    }
+    off += 1
+    // A scheme has 2 to 32 bytes.
+    for {
+        if off >= max_end || off - start > 32 {
+            return null
+        }
+        let b: u8 = text[off]
+        if b == ':' && off - start >= 3 {
+            break
+        }
+        if !is_alphanumeric(b) && b != '+' && b != '-' && b != '.' {
+            return null
+        }
+        off += 1
+    }
+    for off < max_end && text[off] != '>' {
+        if is_control_or_space(text[off]) || text[off] == '<' {
+            return null
+        }
+        off += 1
+    }
+    if off >= max_end {
+        return null
+    }
+    return off + 1
+}
+
+// ^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+
+//  @[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?
+//  (?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$
+fn scan_autolink_email(text: String, start: usize, max_end: usize) ?usize {
+    var off: usize = start + 1
+    for off < max_end && is_email_name_byte(text[off]) {
+        off += 1
+    }
+    if off == start + 1 || off >= max_end || text[off] != '@' {
+        return null
+    }
+    off += 1
+    var label_size: usize = 0
+    for off < max_end {
+        let b: u8 = text[off]
+        if is_alphanumeric(b) || (b == '-' && label_size > 0) {
+            label_size += 1
+        } else if b == '.' && label_size > 0 && text[off - 1] != '-' {
+            label_size = 0
+        } else {
+            break
+        }
+        if label_size > 63 {
+            return null
+        }
+        off += 1
+    }
+    if label_size == 0 || off >= max_end || text[off] != '>' || text[off - 1] == '-' {
+        return null
+    }
+    return off + 1
+}
+
+fn is_email_name_byte(b: u8) bool {
+    match b {
+        '.', '!', '#'..='\'', '*', '+', '/', '=', '?', '^'..='`', '{'..='~', '-' => return true
+        _ => return is_alphanumeric(b)
+    }
+}
+
+// The next two find the resolved mark that covers `off`, or return null. `cursor` is where to start
+// in the list of marks, and left where the next search in the same direction can go on, so that a
+// scan over the text goes over the marks once.
+
+// Here `cursor` is one after the first mark to look at.
+fn (marks: Marks).scan_left_for_resolved_mark(off: usize, cursor: mut usize) ?usize {
+    for cursor > 0 {
+        let mark: Mark = marks.list[cursor - 1]
+        if mark.char != DUMMY && mark.start <= off {
+            if off < mark.end && mark.resolved {
+                return cursor - 1
+            }
+            if mark.end <= off {
+                break
+            }
+        }
+        cursor.* -= 1
+    }
+    return null
+}
+
+fn (marks: Marks).scan_right_for_resolved_mark(off: usize, cursor: mut usize) ?usize {
+    for cursor < marks.list.len() {
+        let mark: Mark = marks.list[cursor]
+        if mark.char != DUMMY && mark.end > off {
+            if mark.start <= off && mark.resolved {
+                return cursor
+            }
+            if mark.start > off {
+                break
+            }
+        }
+        cursor.* += 1
+    }
+    return null
+}
+
+// Where the user name that ends at `end` starts, or null if there is none.
+fn (marks: Marks).scan_user_name(
+    text: String,
+    line_start: usize,
+    end: usize,
+    cursor: mut usize,
+) ?usize {
+    var off: usize = end
+    var seen_delimiter = true
+    for off > line_start {
+        off -= 1
+        let b: u8 = text[off]
+        if is_alphanumeric(b) {
+            seen_delimiter = false
+            continue
+        }
+        if !is_whitespace(b) && marks.scan_left_for_resolved_mark(off, mut cursor) != null {
+            off += 1
+            break
+        }
+        // This leaves `off` on the second of two delimiters, so that the first one, after the
+        // correction below, belongs to the name: md4c does the same.
+        if seen_delimiter {
+            break
+        }
+        if b == '.' || b == '-' || b == '_' || b == '+' {
+            seen_delimiter = true
+        } else {
+            off += 1
+            break
+        }
+    }
+    if off != end && seen_delimiter {
+        off += 1
+    }
+    if off == end {
+        return null
+    }
+    return off
+}
+
+struct HostName {
+    end: usize,
+    // How many parts it has between its dots.
+    parts: usize,
+}
+
+// The host name at `start`, or null if there is a `(` right after it.
+fn (marks: Marks).scan_host_name(
+    text: String,
+    start: usize,
+    line_end: usize,
+    cursor: mut usize,
+) ?HostName {
+    var off: usize = start
+    var parts: usize = 0
+    var part_start: usize = start
+    var seen_hyphen = true
+    var seen_dot = true
+    for off < line_end {
+        let b: u8 = text[off]
+        if is_alphanumeric(b) {
+            seen_hyphen = false
+            seen_dot = false
+            off += 1
+            continue
+        }
+        if !is_whitespace(b) && marks.scan_right_for_resolved_mark(off, mut cursor) != null {
+            break
+        }
+        if b == '(' {
+            return null
+        }
+        if seen_hyphen {
+            break
+        }
+        if b == '-' || b == '_' {
+            seen_hyphen = true
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            part_start = off
+            parts += 1
+        } else {
+            break
+        }
+        off += 1
+    }
+    if off != part_start && (seen_hyphen || seen_dot) {
+        off -= 1
+    }
+    if off != part_start {
+        parts += 1
+    }
+    return HostName{ end: off, parts: parts }
+}
+
+// Where the path, query and fragment at `start` end, without the punctuation and the closing
+// brackets at the end that more likely belong to the text around. `trimmed` tells if there were any.
+struct UrlTail {
+    end: usize,
+    trimmed: bool,
+}
+
+fn (marks: Marks).scan_url_tail(
+    text: String,
+    start: usize,
+    line_end: usize,
+    right_cursor: mut usize,
+) UrlTail {
+    // How many more brackets close than open.
+    var parens: isize = 0
+    var brackets: isize = 0
+    var braces: isize = 0
+    var off: usize = start
+    for off < line_end {
+        let char: DecodedChar = decode_unicode(text, off)
+        if is_url_end(char.code_point) {
+            break
+        }
+        if char.code_point >= 0x80 {
+            off += char.size
+            continue
+        }
+        let b: u8 = text[off]
+        if !is_alphanumeric(b) {
+            let found: ?usize = marks.scan_right_for_resolved_mark(off, mut right_cursor)
+            if found != null {
+                // An entity or an escape is only a few characters of the URL.
+                let mark: Mark = marks.list[found]
+                if mark.char == '&' || (mark.char == '\\' && !is_newline(text[mark.start + 1])) {
+                    off = mark.end
+                    continue
+                }
+                break
+            }
+        }
+        match b {
+            '(' => parens -= 1
+            ')' => parens += 1
+            '[' => brackets -= 1
+            ']' => brackets += 1
+            '{' => braces -= 1
+            '}' => braces += 1
+            _ => {}
+        }
+        off += 1
+    }
+    let scan_end: usize = off
+
+    var cursor: usize = right_cursor + 1
+    for off > start {
+        let b: u8 = text[off - 1]
+        let found: ?usize = marks.scan_left_for_resolved_mark(off - 1, mut cursor)
+        if found != null {
+            // An entity goes as a whole, and an escape with what it escapes.
+            var mark: Mark = marks.list[found]
+            if mark.char == ';' {
+                mark = marks.list[mark.partner]
+            }
+            if mark.char != '&' && !is_terminal_punct(b) {
+                break
+            }
+            off = mark.start
+        } else if b == ')' && parens > 0 {
+            parens -= 1
+            off -= 1
+        } else if b == ']' && brackets > 0 {
+            brackets -= 1
+            off -= 1
+        } else if b == '}' && braces > 0 {
+            braces -= 1
+            off -= 1
+        } else if is_terminal_punct(b) {
+            off -= 1
+        } else {
+            break
+        }
+    }
+    return UrlTail{ end: off, trimmed: off < scan_end }
+}
+
+fn is_url_end(code_point: u32) bool {
+    return (
+        code_point < 0x20
+        || code_point == u32('<')
+        || code_point == 0x7F
+        || is_unicode_whitespace(code_point)
+        // A broken byte: to md4c a negative number, so less than 0x20.
+        || code_point > 0x1F_FFFF
+    )
+}
+
+fn is_terminal_punct(b: u8) bool {
+    match b {
+        '?', '!', '.', ',', ':', ';', '*', '_', '~', '\'', '"' => return true
+        _ => return false
+    }
+}
+
+// Whether a plain autolink may end before `b`.
+fn can_follow_autolink(b: u8, email: bool) bool {
+    match b {
+        ')', '}', ']', '.', '!', '?', ',', ';' => return true
+        ':', '*', '_', '~', '\'', '"', '<' => return !email
+        _ => return false
+    }
+}
+
+// Resolves the mark at `index`, a `@`, `:` or `.`, with the dummy after it if it is part of a link.
+fn (context: mut Context)->analyze_permissive_autolink(text: String, index: usize) {
+    let mark: Mark = context.marks.list[index]
+    let line: Mark = context.marks.list[index + 1]
+    let email: bool = mark.char == '@'
+    var start: usize = mark.start
+    var left_cursor: usize = index + 1
+    var right_cursor: usize = index
+    var missing_mailto = false
+
+    if email {
+        let name: ?usize = context.marks.scan_user_name(text, line.start, start, mut left_cursor)
+        if name == null {
+            return
+        }
+        start = name
+        if start >= 7 && has_at(text, start - 7, "mailto:") {
+            start -= 7
+        } else if start >= 5 && has_at(text, start - 5, "xmpp:") {
+            start -= 5
+        } else {
+            missing_mailto = true
+        }
+    }
+
+    if start > line.start && !can_precede_autolink(text, start) {
+        let before: ?usize = context.marks.scan_left_for_resolved_mark(start - 1, mut left_cursor)
+        if before == null || !context.marks.list[before].opener {
+            return
+        }
+    }
+
+    let host: ?HostName = context.marks.scan_host_name(text, mark.end, line.end, mut right_cursor)
+    // With a scheme one part is enough: `http://localhost`.
+    if host == null || host.parts == 0 || (host.parts == 1 && mark.char != ':') {
+        return
+    }
+    var end: usize = host.end
+    if !email && end + 1 < line.end && text[end] == ':' && ascii::is_digit(text[end + 1]) {
+        end += 2
+        for end < line.end && ascii::is_digit(text[end]) {
+            end += 1
+        }
+    }
+
+    // Many candidates in one long tail would each scan it all.
+    // See https://github.com/mity/md4c/issues/464.
+    if end < context.autolink_horizon {
+        return
+    }
+
+    let trimmed: bool
+    if !email && end < line.end && (text[end] == '/' || text[end] == '?' || text[end] == '#') {
+        let tail: UrlTail = context.marks.scan_url_tail(text, end, line.end, mut right_cursor)
+        end = tail.end
+        trimmed = tail.trimmed
+    } else {
+        trimmed = false
+    }
+
+    if (
+        !trimmed
+        && end < line.end
+        && !can_follow_autolink(text[end], email)
+        && !is_unicode_whitespace(decode_unicode(text, end).code_point)
+    ) {
+        let after: ?usize = context.marks.scan_right_for_resolved_mark(end, mut right_cursor)
+        if after == null || !context.marks.list[after].closer {
+            context.autolink_horizon = end
+            return
+        }
+    }
+
+    let opener: mut Mark = mut context.marks.list[index]
+    opener.start = start
+    opener.end = start
+    opener.missing_mailto = missing_mailto
+    let closer: mut Mark = mut context.marks.list[index + 1]
+    closer.char = mark.char
+    closer.start = end
+    closer.end = end
+    context.marks->resolve_range(index, index + 1)
+}
+
+fn can_precede_autolink(text: String, off: usize) bool {
+    match text[off - 1] {
+        '(', '{', '[' => return true
+        _ => return is_unicode_whitespace(decode_unicode_before(text, off))
+    }
+}

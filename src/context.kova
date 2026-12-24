@@ -1,0 +1,83 @@
+import std::math
+
+// The parser's state (md4c.c, `MD_CTX`). Functions take the document's text as a parameter beside
+// it, since a field can't view what the caller owns.
+
+// Parses documents and sends what it finds to `handler`, whose functions are called directly.
+pub struct Parser<H: Handler> {
+    pub handler: H,
+    context: Context,
+}
+
+struct Context {
+    options: Options,
+    // The columns that make a line indented code, or the largest number without that.
+    code_indent: usize,
+    // Whether the text has a NUL. Few do, and the others are searched faster.
+    has_nul: bool,
+    // The document's blocks in order, and the lines of the leaves among them.
+    blocks: List<BlockRecord> = List<BlockRecord>.new(),
+    lines: List<Line> = List<Line>.new(),
+    // Whether the last of `blocks` still takes lines.
+    has_open_block: bool = false,
+    // Blank lines not yet in `blocks`, only counted with `Options.preserve_blank_lines`.
+    blank_lines: usize = 0,
+    // The quotes and lists that the current line is in.
+    containers: List<Container> = List<Container>.new(),
+    line_state: LineState = LineState{ .. },
+    // The first line of the open block, or blank: what the next line is depends on it.
+    pivot: LineAnalysis = BLANK_LINE,
+    references: References,
+    footnotes: Footnotes = Footnotes{ .. },
+    // Those of the block whose inlines are being parsed.
+    marks: Marks,
+    code_spans: CodeSpanSearch,
+    // Finds what makes a text not `clean`.
+    html_escapes: ByteSearch,
+    html_horizons: HtmlHorizons = HtmlHorizons{ .. },
+    // No permissive autolink ends before this, so that a failed one isn't scanned again.
+    autolink_horizon: usize = 0,
+    // For text put together to show it to the handler. Cleared by whoever uses it.
+    buffer: String = "",
+}
+
+fn Context.new(options: Options, text: String) Context {
+    let has_nul: bool = text.contains("\0")
+    let code_indent: usize
+    if options.indented_code_blocks {
+        code_indent = 4
+    } else {
+        code_indent = usize.MAX
+    }
+    return Context{
+        options: options,
+        code_indent: code_indent,
+        has_nul: has_nul,
+        references: References{ max_output: 16 * math::min(text.len(), 64 * 1024), .. },
+        marks: Marks.new(options, has_nul),
+        code_spans: CodeSpanSearch{ last_closers: [MAX_CODE_SPAN_MARK]usize.filled(0), .. },
+        html_escapes: ByteSearch.new(html_escapes(has_nul)),
+        ..
+    }
+}
+
+fn (parser: mut Parser<H>)->send_text(kind: TextKind, text: String) !Stopped {
+    if text.len() > 0 {
+        try parser.handler->text(kind, text, false)
+    }
+}
+
+// Sends the `text` of a code or HTML block with a `TextKind.Nul` for each NUL. As in md4c, the NUL
+// then comes once more, at the start of the text after it.
+fn (parser: mut Parser<H>)->send_text_with_nuls(kind: TextKind, text: String) !Stopped {
+    var start: usize = 0
+    var off: usize = 0
+    for let found = text[off..].index_of("\0") {
+        off += found
+        try parser->send_text(kind, text[start..<off])
+        try parser->send_text(TextKind.Nul, text[off..=off])
+        start = off
+        off += 1
+    }
+    try parser->send_text(kind, text[start..])
+}

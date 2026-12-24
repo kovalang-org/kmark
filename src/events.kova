@@ -1,0 +1,164 @@
+import std
+
+// What the parser tells its handler (md4c.h).
+
+// A part of the document's structure. Entered and left as a whole, with the same details.
+pub enum Block {
+    Document,
+    Quote,
+    UnorderedList {
+        tight: bool,
+        // The bullet: `-`, `+` or `*`.
+        marker: u8,
+    },
+    OrderedList {
+        start: u32,
+        tight: bool,
+        // `.` or `)`.
+        delimiter: u8,
+    },
+    // `task` only with `Options.task_lists`.
+    ListItem {
+        task: ?Task,
+    },
+    ThematicBreak,
+    Heading {
+        level: u8,
+    },
+    // The lines come as `TextKind.Code`, each ended by a `\n`. One text can hold several lines, or
+    // a part of one. `fence` is null for indented code, whose `info` and `language` are empty.
+    CodeBlock {
+        info: Attribute,
+        language: Attribute,
+        fence: ?u8,
+    },
+    // The lines come as `TextKind.Html`, in the same way.
+    HtmlBlock,
+    Paragraph,
+    Table {
+        columns: usize,
+        head_rows: usize,
+        body_rows: usize,
+    },
+    TableHead,
+    TableBody,
+    TableRow,
+    TableHeaderCell {
+        align: Align,
+    },
+    TableCell {
+        align: Align,
+    },
+    // All the footnotes that are referred to, at the end of the document, by first reference.
+    FootnoteSection,
+    Footnote {
+        id: usize,
+        reference_count: usize,
+        label: Attribute,
+    },
+    Admonition {
+        kind: AdmonitionKind,
+    },
+    // A run of blank lines between two blocks, only with `Options.preserve_blank_lines`.
+    BlankLines {
+        count: usize,
+    },
+}
+
+pub struct Task {
+    // `x`, `X` or a space.
+    pub mark: u8,
+    // Where the mark is in the document.
+    pub offset: usize,
+}
+
+pub enum Align implements std::Equality {
+    Unspecified,
+    Left,
+    Center,
+    Right,
+}
+
+pub enum AdmonitionKind implements std::Equality {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+pub fn (kind: AdmonitionKind).name() String {
+    match kind {
+        AdmonitionKind.Note => return "note"
+        AdmonitionKind.Tip => return "tip"
+        AdmonitionKind.Important => return "important"
+        AdmonitionKind.Warning => return "warning"
+        AdmonitionKind.Caution => return "caution"
+    }
+}
+
+// A piece of a block's text with a meaning of its own.
+pub enum Span {
+    Emphasis,
+    Strong,
+    Link {
+        destination: Attribute,
+        title: Attribute,
+        autolink: bool,
+    },
+    // What is inside is the description, which can hold spans too, even images.
+    Image {
+        source: Attribute,
+        title: Attribute,
+    },
+    Code,
+    Insert,
+    Strikethrough,
+    Math,
+    DisplayMath,
+    WikiLink {
+        target: Attribute,
+    },
+    Underline,
+    Spoiler,
+    Superscript,
+    Subscript,
+    // Entered and left with no text between. `reference` counts those to the same footnote from 1.
+    FootnoteReference {
+        id: usize,
+        reference: usize,
+        label: Attribute,
+    },
+    Highlight,
+}
+
+pub enum TextKind implements std::Equality {
+    Normal,
+    // A NUL, which CommonMark wants replaced by U+FFFD.
+    Nul,
+    HardBreak,
+    SoftBreak,
+    // An entity as it was written, `&nbsp;` or `&#xA0;`. The name may be unknown.
+    Entity,
+    Code,
+    Html,
+    Math,
+}
+
+// Returned by a handler to end the parsing.
+pub enum Stopped implements std::Error, std::Equality {
+    ByHandler,
+}
+
+// Takes the document in order. The strings are views of the caller's text wherever that has them.
+pub interface Handler {
+    fn (h: mut Self)->enter_block(block: Block) !Stopped
+    fn (h: mut Self)->leave_block(block: Block) !Stopped
+    fn (h: mut Self)->enter_span(span: Span) !Stopped
+    fn (h: mut Self)->leave_span(span: Span) !Stopped
+    // `clean` promises that the text has no `"`, `&`, `'`, `<`, `>` or NUL: HTML can take it as it
+    // is, in an attribute too. It says nothing about URLs or other formats. Without it the text may
+    // have them or not. A handler can always ignore it. Who calls a handler with a text of unknown
+    // content says `false`.
+    fn (h: mut Self)->text(kind: TextKind, text: String, clean: bool) !Stopped
+}

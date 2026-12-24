@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Compare a converter with md2html byte for byte on generated Markdown (needs tools/fetch-md4c.sh).
+
+Input N is generated from the seed N alone: mutated and spliced examples of md4c's test files, mixes of block and
+inline markers, deep nesting, tables, autolinks, footnotes, and damaged bytes. Every group of 40 seeds has a random set
+of options. The inputs of a group go through each program at once, one after the other in a document; a document that
+differs is taken apart, and what still differs is shrunk, its options too. Mismatches that shrink to the same shape are
+one kind, printed once with the seed that replays it and a command line.
+Exit status: 0 no mismatch, 1 some, 2 can't run.
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import itertools
+import multiprocessing
+import random
+import re
+import shlex
+import time
+import md4c_oracle as oracle
+
+GROUP = 40  # seeds with the same options
+
+BLOCK = """- |* |+ |1. |2) |0. |123456789. |1234567890. |-|1.|> |>|>> |# |## |###### |#######|#|```|````|~~~|~~~~|``` a b
+|~~~ `x` &amp; \\*|``` language-x|---|***|___|- - -|===|=|--|* * a|    |   |  | |\t|\t\t| \t|  \t|<div>|</div>|<!--|-->|<?|?>|<!A|<![CDATA[|]]>
+|<pre>|</pre>|<script>|</script>|<style>|<textarea>|<a href="x">|<b>|</b>|<del|<table>|<x-y />|[a]: |[a]: /u 't'|[a]:
+|[a]: <b c> "t|[A b]: /u (t)|[ẞ]: /s|[a]: /u\\ v "x" y|[\\]]: /r|[]: /e|[^a]: |[^a]: b|[^b]:|[^A]: c|[^\\*]: d|[^a b]: e|[^]: f
+|[^c]: [^a] [^b]|- [ ] |- [x] |1. [X] |- [ ]|* [y] |[ ] |> [!NOTE]|> [!tip]|> [!Warning] x|> [!CAUTION]|> [!IMPORTANT]|[!NOTE]
+|> [!NOPE]|a|b|-|---|:-:|---:|\u2028|--- | ---|:--|:-:|a \\| b \\| c|\\|a\\|b\\||--\\|--|\\|-\\|-\\||:-\\|-:\\|:-:|-\\|-|- \\| -|\\|\\|--
+|a\\|`b\\\\\\|c`\\|d|\\||\\|\\|""".replace("\n|", "|")
+BLOCK = [token.replace("\0", "|") for token in BLOCK.replace("\\|", "\0").split("|")]
+
+INLINE = r"""*¦**¦***¦****¦_¦__¦___¦*a¦a*¦_a¦a_¦**a¦a**¦`¦``¦```¦` ¦[¦]¦![¦(¦)¦](¦](/u)¦](/u "t")¦](/u 't')¦](<a b>)¦](<¦>)¦](a(b)c)
+¦](\)¦][]¦][a]¦[a]¦[a][]¦[A  b]¦[SS]¦[ß]¦[ẞ]¦![a]¦[a](b)¦[](¦<¦>¦<a>¦</a>¦<a b="c" d=e f='g'>¦<a b=¦<b/>¦<!-- c -->¦<!-->¦<!--->
+¦<!-- a--b -->¦<?p?>¦<!D x>¦<![CDATA[x]]>¦<!--¦<?¦<!D¦<![CDATA[¦-->¦?>¦]]>¦<http://a.b/c?d=e&f>¦<ab:>¦<a@b.c>¦<A+b@c-d.e>¦<a@-b>
+¦<http://a b>¦\¦\\¦\*¦\`¦\[¦\]¦\<¦\&¦\!¦\a¦\"¦\|¦&¦&amp;¦&lt;¦&quot;¦&#0;¦&#35;¦&#x22;¦&#X41;¦&#xD800;¦&#x110000;¦&#1114112;
+¦&#12345678;¦&#x1234567;¦&#;¦&#x;¦&nbsp;¦&copy¦&;¦&ngE;¦&#10;¦&#32;¦&#x00a0;¦&nosuch;¦"¦'¦!¦:¦.¦,¦;¦-¦+¦=¦~¦#¦%¦%20¦%zz¦$¦^¦{¦}¦/¦?¦@
+¦a¦b¦c¦A¦foo¦bar¦0¦1¦é¦ß¦İ¦漢¦😀¦“¦”¦—¦ ¦  ¦   ¦~~¦~~~¦~~a¦a~~¦~a¦a~¦==¦===¦==a¦a==¦++¦+++¦++a¦a++¦||¦|¦|||¦||a¦a||¦^a¦a^¦$$¦$$$
+¦$a¦a$¦$$a¦a$$¦[[¦]]¦[[a¦b]]¦[[a|b]]¦[[a|¦|b]]¦[^a]¦[^b]¦[^A]¦[^¦[^c]¦[^a b]¦[^\*]¦![^a]¦[^a](u)
+¦http://a.b¦https://¦http://localhost¦http://a.b/c(d)¦http://a.b/c)¦http://a.b/?x=1&amp;y=2¦http://a.b/_c_¦http://a.b:80/¦ftp://a.b/c.
+¦://¦http://a_b.c¦http://a.b/c#d!¦www.a.b¦www.a.b/c*d*¦www.¦www.a¦.a¦www.a-b.c/)¦a@b.c¦a.b+c@d-e.f¦a@b¦@b.c¦a@b.c.¦_a@b.c_¦mailto:a@b.c
+¦https://a.b/~c~¦http://a.b/[c]¦http://a.b/&copy;¦http://a.b/\*¦<http://a.b""".replace("\n¦", "¦").split("¦") \
+    + ["\u00a0", "\u2003", "\u3000", "\u200b", "\u0301", "\ufeff", "\x0b", "\x0c", "\x01", "\x7f", "\x85", "\t", "\\\n", "  \n"]
+
+# What a search beyond one block, cell or span may find or leave.
+SPANNING = ["`", "``", "`" * 32 + " a" + "`" * 32, "\\`", "\\|", "|", "<!--", "-->", "<?", "?>", "<x:y>", "<b>", "&", ";", "&amp;", "*", "_", "[", "](u)", "]",
+            " ", "a", "http://a/", "http://a.b/c?", "www.a.b", "a@b.c", "mailto:a@b.c", "/", "(", ")", "$", "~", "=="]
+
+# Lines that depend on those before them, in and out of containers.
+LINES = ["", "", "", " ", "\t", "a", "a", "  b", "\ta", "\t\ta", "    a", "\t`", "```", "  ```", "~~~", " ~~~", "-", "- a", "1. a", "> a", ">",
+         "---", "<div>", "<!-- a", "[a]: u"]
+
+CLOSERS = 'x --> ?> ]]> </script> </pre> </style> </textarea>'  # ends every kind of HTML block
+
+NESTERS = ["> ", ">", "- ", "* ", "+ ", "1. ", "1) ", "-\t", ">\t", "[", "![", "*", "**", "_", "*a **a ", "_a __a ", "[a](",
+           "<", "(", "\\", "`", "&", "[a]", "![a](b", "<a ", "***a* ", "*_", "> - ", "- > ", "- 1. ", "\t", "    ",
+           "](", "a**b_", "<!--", "&#", "[[", "[^", "[^a]", "~~a ~b ", "||", "||a ", "==a ", "++a ", "^a ", "$a ", "|", "a|", "-|",
+           "www._", "http://a.b/(", "www.a.b#(", "a@b.c ", "> [!NOTE]\n> "]
+
+DAMAGE = [b"\0", b"\0\0", b"\x80", b"\xa0", b"\xbf", b"\xc0\x80", b"\xc0\xa0", b"\xc1", b"\xc2", b"\xc3", b"\xe2\x82", b"\xe2\x80",
+          b"\xed\xa0\x80", b"\xf0\x9f\x98", b"\xf4\x90\x80\x80", b"\xf5", b"\xfe", b"\xff", b"\xef\xbf\xbd", b"\xef\xbf\xbe",
+          b"\xef\xbb\xbf", b"\r", b"\r\r", b"\r\n", b"\n", b"\t", b"\x1b"]
+
+
+def options_of(seed):
+    r = random.Random(f"options {seed // GROUP}")
+    kind = r.random()
+    if kind < 0.1:
+        return []
+    if kind < 0.2:
+        return ["--github"]
+    share = r.choice((0.1, 0.3, 0.5, 0.8, 1))
+    chosen = [option for option in oracle.EXTENSIONS if r.random() < share]
+    return chosen + [option for option in oracle.SUPPRESSIONS + oracle.RENDERING if r.random() < 0.1]
+
+
+class Generator:
+    def __init__(self):
+        self.corpus = [e["markdown"] for file in oracle.suites() for e in oracle.examples(file)]
+        # spec.txt has two in three examples, and none of an extension.
+        self.extensions = [e["markdown"] for file in oracle.suites() if file != "spec.txt" for e in oracle.examples(file)]
+        self.entities = oracle.entities()
+        self.folding = [c for c in map(chr, range(0x80, 0x1F000)) if c.casefold() != c]
+
+    def make(self, seed):
+        r = random.Random(seed)
+        kind = r.choices((self.mutate, self.splice, self.mix, self.lines, self.nest, self.reference, self.table,
+                          self.shared), (22, 10, 18, 18, 4, 7, 9, 12))[0]
+        text = kind(r)
+        ending = r.random()
+        if ending < 0.05:
+            text = text.replace("\n", "\r\n")
+        elif ending < 0.1:
+            text = text.replace("\n", "\r")
+        elif ending < 0.15:
+            text = "".join(r.choice(("\n", "\r", "\r\n")) if c == "\n" else c for c in text)
+        data = text.encode()
+        if r.random() < 0.15:
+            for _ in range(r.randint(1, 4)):
+                at = r.randint(0, len(data))
+                data = data[:at] + r.choice(DAMAGE) + data[at + r.choice((0, 0, 1, 2)):]
+        if r.random() < 0.05:
+            data = data[:r.randint(0, len(data))]
+        if r.random() < 0.02:
+            data = b"\xef\xbb\xbf" + data
+        return data
+
+    def example(self, r):
+        return r.choice(self.extensions if r.random() < 0.5 else self.corpus)
+
+    def character(self, r):
+        """Any code point, favouring the planes with letters and punctuation."""
+        code = r.randrange(0x20, r.choice((0x250, 0x3000, 0x10000, 0x20000, 0x110000)))
+        return "\ufffd" if 0xD800 <= code < 0xE000 else chr(code)
+
+    def token(self, r):
+        pick = r.random()
+        if pick < 0.03:
+            return self.character(r)
+        if pick < 0.05:
+            return r.choice(self.entities)
+        if pick < 0.07:
+            return r.choice((f"&#{r.randrange(0x120000)};", f"&#x{r.randrange(0x120000):x};"))
+        return r.choice(BLOCK if pick < 0.15 else INLINE)
+
+    def inline(self, r, most=12):
+        joiner = r.choice(("", "", " "))
+        if r.random() < 0.3:  # few kinds of token, so that they meet
+            tokens = [self.token(r) for _ in range(r.randint(2, 4))]
+            return joiner.join(r.choice(tokens) for _ in range(r.randint(1, 2 * most)))
+        return joiner.join(self.token(r) for _ in range(r.randint(1, most)))
+
+    def mix(self, r):
+        return "".join("\n" if r.random() < 0.12 else self.token(r) for _ in range(r.randint(2, 40)))
+
+    def lines(self, r):
+        """Lines that start with block markers, often the containers of the line before, or some of them."""
+        containers = [token for token in BLOCK if re.fullmatch(r"([-*+>]|\d+[.)])*\s*", token)]
+        out, prefix = [], ""
+        for _ in range(r.randint(1, 10)):
+            if r.random() < 0.5:
+                prefix = "".join(r.choice(containers) for _ in range(r.randint(0, 3)))
+            elif r.random() < 0.5:
+                prefix = re.sub(r"[^\s>]", " ", prefix)
+            elif r.random() < 0.3:
+                prefix = prefix[:r.randint(0, len(prefix))]  # lazy
+            start = r.choice(BLOCK) if r.random() < 0.4 else ""
+            out.append(prefix + start + ("" if r.random() < 0.25 else self.inline(r, 6)))
+            if r.random() < 0.25:
+                out += [r.choice(("", "", "", " ", "\t", ">"))] * r.choice((1, 1, 2, 3))
+        return "\n".join(out) + r.choice(("\n", ""))
+
+    def table(self, r):
+        columns = r.randint(1, 5)
+
+        def row(cell):
+            count = columns if r.random() < 0.9 else r.randint(0, 7)
+            text = r.choice(("|", "|", " | ")).join(cell() for _ in range(count))
+            return r.choice(("", "|", "| ")) + text + r.choice(("", "|", " |", "||"))
+        rows = [row(lambda: self.inline(r, 3).replace("\n", "")),
+                row(lambda: r.choice(("-", "---", ":-", "-:", ":-:", " --- ", "-" if r.random() < 0.9 else "a")))]
+        rows += [row(lambda: self.inline(r, 4)) for _ in range(r.randint(0, 5))]
+        text = "\n".join(rows)
+        if r.random() < 0.3:
+            text = self.contain(r, text)
+        return r.choice(("", "", "a\n", "a\n\n")) + text + r.choice(("", "\n", "\n\n", "\na", "\n> b", "\n# c"))
+
+    def shared(self, r):
+        """Blocks and table rows of the same few tokens, some of them links that go on into other cells: what is kept from
+        one block, cell or span for the next shows there."""
+        tokens = [self.token(r).replace("\n", "") for _ in range(r.randint(2, 6))]
+        tokens += r.sample(SPANNING, r.randint(1, 5))
+
+        def run(most):
+            return "".join(r.choice(tokens) for _ in range(r.randint(0, most)))
+
+        def row():
+            cells = [run(4) for _ in range(r.randint(2, 6))]
+            if r.random() < 0.5:
+                a, b = sorted(r.choices(range(len(cells)), k=2))
+                cells[a] += "[" + run(2)
+                cells[b] += r.choice(("](u)", "](u)", "][a]", "]", "]]")) + run(2)
+            return "|" + "|".join(cells) + "|"
+        blocks = []
+        for _ in range(r.randint(2, 6)):
+            kind = r.randrange(6)
+            if kind < 3:
+                blocks.append("a|b|c|d\n-|-|-|-\n" + "\n".join(row() for _ in range(r.randint(1, 8))))
+            elif kind == 3:
+                blocks.append("[^a] " + run(6) + "\n\n[^a]: " + run(8))
+            elif kind == 4:
+                blocks.append("\n".join(r.choice(LINES) for _ in range(r.randint(3, 12))))
+            else:
+                blocks.append(r.choice(("", "", "- ", "# ", "> ")) + run(12))
+        return "\n\n".join(blocks) + "\n"
+
+    def nest(self, r):
+        depth = r.choice((5, 20, 33, 100, 100, 1000))
+        opener = r.choice(NESTERS)
+        closer = r.choice(("", "", "]", ")", "*", "**", "_", "`", "](b)", ">", "\n", " a** a*", "]]", "||", "~~", "|"))
+        if r.random() < 0.2:
+            step = r.choice(("  ", " ", "\t", "> "))
+            depth = min(depth, 100)
+            return "".join(step * i + opener + "a\n" for i in range(depth)) + self.inline(r)
+        return opener * depth + self.inline(r, 4) + closer * r.choice((depth, depth, depth - 1, depth + 1, 1))
+
+    def reference(self, r):
+        label = "".join(r.choice((r.choice(self.folding), self.token(r), "a", "B")) for _ in range(r.randint(1, 4)))
+        note = r.choice(("", "", "^"))
+        label = note + label
+        other = r.choice((label, label.casefold(), label.upper(), label.lower(), label.replace(" ", "\n"), f" {label}\t"))
+        title = r.choice(("", "", ' "t"', "\n't'", " (t)", ' "t" x', "\n(t", ' "' + self.inline(r, 3) + '"'))
+        url = r.choice(("/u", "<>", "<a b>", "", "/" + self.inline(r, 3)))
+        uses = [r.choice((f"[{label}]", f"[x][{label}]", f"![{label}][]", self.inline(r, 5) + f"[{label}]"))
+                for _ in range(r.choice((1, 1, 3)))]
+        definition = f"[{other}]:{r.choice((' ', '', chr(10)))}{url}{title}"
+        if note:
+            definition = f"[{other}]: {self.lines(r) if r.random() < 0.5 else self.inline(r, 5)}"
+        parts = [" ".join(uses), *[definition] * r.choice((1, 1, 1, 2))]
+        r.shuffle(parts)
+        return r.choice(("", "", "> ", "- ")) + r.choice(("\n\n", "\n", "\n\n\n")).join(parts) + "\n"
+
+    def mutate(self, r):
+        text = self.example(r)
+        for _ in range(r.randint(1, 6)):
+            a, b = sorted((r.randint(0, len(text)), r.randint(0, len(text))))
+            b = min(b, a + r.choice((1, 1, 2, 5, 50)))
+            change = r.randrange(7)
+            if change == 0:
+                text = text[:a] + text[b:]
+            elif change == 1:
+                text = text[:b] + text[a:]  # repeats a..b
+            elif change <= 3:
+                text = text[:a] + self.token(r) + text[a:]
+            elif change == 4:
+                text = text[:a] + self.token(r) + text[b:]
+            elif change == 5:
+                lines = text.split("\n")
+                i = r.randrange(len(lines))
+                lines[i] = r.choice(BLOCK) + lines[i]
+                text = "\n".join(lines)
+            else:
+                text = self.contain(r, text)
+        return text
+
+    def contain(self, r, text):
+        first, rest = r.choice((("> ", "> "), (">", ">"), ("> ", ""), ("- ", "  "), ("1. ", "   "), ("- ", ""), ("\t", "\t"),
+                                ("-\t", "\t"), ("- ", "\t"), (">\t", ">\t"), (" ", " "), ("   ", "   "), ("[^a]: ", "    "),
+                                ("> [!NOTE]\n> ", "> ")))
+        return first + text.replace("\n", "\n" + rest)
+
+    def splice(self, r):
+        text = ""
+        for _ in range(r.randint(2, 4)):
+            part = self.example(r)
+            if r.random() < 0.5:
+                part = part[r.randint(0, len(part)):] if r.random() < 0.5 else part[:r.randint(0, len(part))]
+            if r.random() < 0.3:
+                part = self.contain(r, part)
+            at = r.choice((len(text), len(text), r.randint(0, len(text))))
+            text = text[:at] + r.choice(("", "\n", "\n\n")) + part + text[at:]
+        return text
+
+
+class Comparison:
+    def __init__(self, md2html, program, timeout):
+        self.md2html, self.program, self.timeout = md2html, program, timeout
+
+    def outcome(self, markdown, options):
+        """None if both programs agree, else (what kind of mismatch, md2html's output, the program's output or error)."""
+        expected, broken = oracle.run(self.md2html + options, markdown, self.timeout)
+        if broken:
+            return "md2html fails", broken.encode(), b""
+        actual, error = oracle.run(self.program + options, markdown, self.timeout)
+        if error:
+            return error.split(":")[0], expected, error.encode()
+        return None if actual == expected else ("output", expected, actual)
+
+    def shrink(self, markdown, options, kind, seconds=60):
+        """Drop options, remove ever smaller pieces, then put plain characters for odd ones, while the same kind of
+        mismatch stays. Returns the input and the options."""
+        deadline = time.monotonic() + seconds
+
+        def fails(data, options):
+            if time.monotonic() > deadline:
+                return False
+            found = self.outcome(data, options)
+            return found is not None and found[0] == kind
+
+        while time.monotonic() < deadline:
+            before = markdown, options
+            for option in options:
+                fewer = [other for other in options if other != option]
+                if fails(markdown, fewer):
+                    options = fewer
+            size = len(markdown) // 2
+            while size:
+                at = 0
+                while at < len(markdown):
+                    shorter = markdown[:at] + markdown[at + size:]
+                    if fails(shorter, options):
+                        markdown = shorter
+                    else:
+                        at += size
+                size //= 2
+            for i in range(len(markdown)):
+                for plain in b"a\n":
+                    if markdown[i] == plain:
+                        break
+                    candidate = markdown[:i] + bytes([plain]) + markdown[i + 1:]
+                    if fails(candidate, options):
+                        markdown = candidate
+                        break
+            if (markdown, options) == before:
+                break
+        return markdown, options
+
+
+def document(inputs):
+    """The inputs one after the other. After each comes what ends an open HTML block, then a marker paragraph."""
+    return b"".join(data + f"\n\n{CLOSERS}\n\nmarker{i}\n\n".encode() for i, data in enumerate(inputs[:-1])) + inputs[-1]
+
+
+def swallowed(output, count):
+    """The first of `count` inputs whose block (a code fence) runs past its marker, or None."""
+    for i in range(count - 1):
+        if f"<p>marker{i}</p>".encode() not in output:
+            return i
+    return None
+
+
+def check_group(job):
+    """Compare the inputs of a range of seeds with the same options. Returns mismatches as (seeds, kind, input, shrunk
+    input, its options)."""
+    first, count = job
+    options = options_of(first)
+    found = []
+    inputs = [generator.make(seed) for seed in range(first, first + count)]
+
+    def alone(i):
+        result = comparison.outcome(inputs[i], options)
+        return [(f"--seed {first + i} --count 1", result[0], inputs[i])] if result else []
+
+    # The document's first input is at its start, its last at its end: one more input alone has both.
+    found += alone(0)
+    start = 0
+    while start < count:
+        part = inputs[start:]
+        # An open code fence hides what follows from the test: that goes into the next document.
+        output, error = oracle.run(comparison.md2html + options, document(part), comparison.timeout)
+        cut = None if error else swallowed(output, len(part))
+        if cut is not None:
+            part = part[:cut + 1]
+        whole = document(part)
+        result = comparison.outcome(whole, options)
+        if result:
+            each = [f for i in range(start, start + len(part)) if i for f in alone(i)]
+            if not each and not found:  # only together
+                each = [(f"--seed {first} --count {count}", result[0], whole)]
+            found += each
+        start += len(part)
+    return count, [(*f, *comparison.shrink(f[2], options, f[1])) for f in found[:shrink_most]], len(found)
+
+
+def shape(shrunk):
+    """What shrunk inputs of one kind have in common: letters and digits, runs of them and of other characters, don't count."""
+    text = re.sub(r"[^\W\d_]+", "a", shrunk.decode("utf-8", "backslashreplace"))
+    return re.sub(r"(.)\1+", r"\1", re.sub(r"\d+", "0", text), flags=re.DOTALL)
+
+
+def start_worker(md2html, program, timeout, most):
+    global generator, comparison, shrink_most
+    generator, comparison, shrink_most = Generator(), Comparison(md2html, program, timeout), most
+
+
+def print_mismatch(args, seeds, kind, original, shrunk, options):
+    print(f"\nMISMATCH {seeds}: {kind}; {len(original)} bytes shrunk to {len(shrunk)}")
+    print(f"  input: {oracle.visible(shrunk[:600])}")
+    if len(shrunk) <= 600:
+        print(f"  {oracle.command_line(args.program + options, shrunk)}")
+    else:
+        print(f"  options: {shlex.join(options)}")
+    result = Comparison(args.md2html, args.program, args.timeout).outcome(shrunk, options)
+    if result is None:
+        print("  no mismatch this time: is a program too slow, or not deterministic?")
+    elif result[0] == "output":
+        for line in oracle.diff(result[1], result[2], ("md2html", "program")).split("\n"):
+            print("  " + line)
+    else:
+        print(f"  md2html: {oracle.visible(result[1][:300])}\n  program: {oracle.visible(result[2][:600])}")
+    sys.stdout.flush()
+
+
+def groups(first, last):
+    """Ranges (first seed, count) that don't cross from one set of options to another."""
+    while last is None or first < last:
+        end = (first // GROUP + 1) * GROUP
+        if last is not None:
+            end = min(end, last)
+        yield first, end - first
+        first = end
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    oracle.add_program_arguments(parser)
+    parser.add_argument("--seed", type=int, help="first seed (default: a random one, printed)")
+    parser.add_argument("--count", type=int, help="inputs to try (default: 20000, or no limit with --seconds)")
+    parser.add_argument("--seconds", type=float, help="stop after this long")
+    parser.add_argument("--jobs", type=int, default=1, help="processes (default: 1)")
+    parser.add_argument("--timeout", type=float, default=10, help="seconds for one run of a program (default: 10)")
+    parser.add_argument("--kinds", type=int, default=20, help="stop after this many kinds of mismatch (default: 20)")
+    parser.add_argument("--show", action="store_true", help="print the inputs instead of comparing them")
+    args = parser.parse_args()
+    if args.seed is None:
+        args.seed = random.SystemRandom().randrange(10**9)
+    if args.count is None and args.seconds is None:
+        args.count = 20000
+    if args.show:
+        generator = Generator()
+        for seed in range(args.seed, args.seed + (args.count or 1)):
+            print(f"{seed} {shlex.join(options_of(seed))}: {oracle.visible(generator.make(seed))}")
+        return
+    oracle.check_programs(args)
+
+    deadline = time.monotonic() + args.seconds if args.seconds is not None else None
+    jobs = groups(args.seed, None if args.count is None else args.seed + args.count)
+    print(f"{shlex.join(args.program)} against {shlex.join(args.md2html)}, from seed {args.seed}", flush=True)
+    kinds, inputs, mismatches = {}, 0, 0
+    with multiprocessing.Pool(args.jobs, start_worker, (args.md2html, args.program, args.timeout, 5)) as pool:
+        # A few groups at a time: Pool.imap would read an endless range at once.
+        while chunk := list(itertools.islice(jobs, args.jobs * 4)):
+            for count, found, total in pool.imap(check_group, chunk):
+                inputs, mismatches = inputs + count, mismatches + total
+                for seeds, kind, original, shrunk, options in found:
+                    key = kind, shape(shrunk)
+                    kinds[key] = kinds.get(key, 0) + 1
+                    if kinds[key] == 1:
+                        print_mismatch(args, seeds, kind, original, shrunk, options)
+            if len(kinds) >= args.kinds or deadline is not None and time.monotonic() >= deadline:
+                break
+    print(f"\n{inputs} inputs (seeds {args.seed} to {args.seed + inputs - 1}), {mismatches} mismatches, {len(kinds)} kinds")
+    for (kind, form), times in sorted(kinds.items(), key=lambda item: -item[1]):
+        print(f"  {times} x {kind}: {oracle.visible(form.encode())[:120]}")
+    sys.exit(1 if mismatches else 0)
+
+
+if __name__ == "__main__":
+    main()

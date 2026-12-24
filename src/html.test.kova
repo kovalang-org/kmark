@@ -1,0 +1,262 @@
+import std::testing
+
+fn raw_attribute(raw: String) Attribute {
+    return Attribute{ raw: raw.clone(), .. }
+}
+
+fn (options: HtmlOptions).block_tags(block: Block) String {
+    var html = HtmlRenderer.new(options)
+    testing::expect(html->enter_block(block).error == null)
+    html.out->append("|")
+    testing::expect(html->leave_block(block).error == null)
+    return html.out
+}
+
+fn (options: HtmlOptions).span_tags(span: Span) String {
+    var html = HtmlRenderer.new(options)
+    testing::expect(html->enter_span(span).error == null)
+    html.out->append("|")
+    testing::expect(html->leave_span(span).error == null)
+    return html.out
+}
+
+fn (options: HtmlOptions).text_html(kind: TextKind, text: String) String {
+    var html = HtmlRenderer.new(options)
+    testing::expect(html->text(kind, text, false).error == null)
+    return html.out
+}
+
+const HTML: HtmlOptions = HtmlOptions{ .. }
+const XHTML: HtmlOptions = HtmlOptions{ xhtml: true, .. }
+
+test "HTML: text is escaped, raw HTML isn't" {
+    testing::expect(HTML.text_html(TextKind.Normal, "") == "")
+    testing::expect(
+        HTML.text_html(TextKind.Normal, "<a> & \"b\" 'c'\xFF")
+        == "&lt;a&gt; &amp; &quot;b&quot; &#x27;c&#x27;\xFF",
+    )
+    testing::expect(HTML.text_html(TextKind.Code, "&lt;") == "&amp;lt;")
+    testing::expect(HTML.text_html(TextKind.Math, "a<b") == "a&lt;b")
+    testing::expect(HTML.text_html(TextKind.Html, "<a b='&'>") == "<a b='&'>")
+    testing::expect(HTML.text_html(TextKind.Nul, "\0") == "\u{FFFD}")
+    // The parser sends a NUL in code again with the text after it.
+    testing::expect(HTML.text_html(TextKind.Code, "\0a<") == "a&lt;")
+    testing::expect(HTML.text_html(TextKind.Html, "\0a<") == "\0a<")
+}
+
+test "HTML: entities" {
+    let cases: [_][2]String = [
+        ["&eacute;", "\u{E9}"],
+        ["&ngE;", "\u{2267}\u{338}"],
+        ["&lt;", "&lt;"],
+        ["&#38;", "&amp;"],
+        ["&#x1F600;", "\u{1F600}"],
+        ["&#XeF;", "\u{EF}"],
+        ["&#0;", "\u{FFFD}"],
+        ["&#xD800;", "\u{FFFD}"],
+        ["&#x110000;", "\u{FFFD}"],
+        ["&nosuch;", "&amp;nosuch;"],
+    ]
+    for entity in cases {
+        testing::expect(HTML.text_html(TextKind.Entity, entity[0]) == entity[1])
+    }
+    let verbatim = HtmlOptions{ verbatim_entities: true, .. }
+    testing::expect(verbatim.text_html(TextKind.Entity, "&eacute;") == "&eacute;")
+}
+
+// The parser sends none of these, but the renderer is public.
+test "HTML: entities the parser never sends" {
+    let cases: [_][2]String = [
+        // Past Unicode, `u32` and any integer.
+        ["&#1114112;", "\u{FFFD}"],
+        ["&#4294967295;", "\u{FFFD}"],
+        ["&#4294967361;", "\u{FFFD}"],
+        ["&#99999999999999999999999999;", "\u{FFFD}"],
+        ["&#x100000041;", "\u{FFFD}"],
+        ["&#XFFFFFFFFFFFFFFFFFFFFFFFF;", "\u{FFFD}"],
+        // Many digits for a small number.
+        ["&#00000000000000000065;", "A"],
+        ["&#x00000000000000000041;", "A"],
+        // A byte that is no digit counts as some number.
+        ["&#!;", "\u{CA}"],
+        // As md4c writes them.
+        ["", ""],
+        ["&", "&amp;"],
+        ["&;", "&amp;;"],
+        ["&#;", "&amp;#;"],
+        ["&#x;", "\u{FFFD}"],
+        ["&a b\n;", "&amp;a b\n;"],
+    ]
+    for entity in cases {
+        testing::expect(HTML.text_html(TextKind.Entity, entity[0]) == entity[1])
+    }
+}
+
+test "HTML: calls out of order and details out of range" {
+    var html = HtmlRenderer.new(HTML)
+    let image = Span.Image{ source: raw_attribute("u"), title: raw_attribute("t") }
+    try html->leave_span(image)
+    try html->leave_span(Span.Emphasis)
+    try html->leave_block(Block.Paragraph)
+    testing::expect(html.out == "\" title=\"t\"></em></p>\n")
+    // The image left too often doesn't spoil the next.
+    html.out->clear()
+    try html->enter_span(image)
+    try html->enter_span(Span.Emphasis)
+    try html->text(TextKind.Normal, "x", false)
+    try html->leave_span(image)
+    testing::expect(html.out == "<img src=\"u\" alt=\"x\" title=\"t\">")
+
+    testing::expect(HTML.block_tags(Block.BlankLines{ count: 0 }) == "|")
+    testing::expect(HTML.block_tags(Block.Heading{ level: 255 }) == "<h255>|</h255>\n")
+    let footnote = Block.Footnote{ id: usize.MAX, reference_count: 0, label: raw_attribute("") }
+    testing::expect(HTML.block_tags(footnote) == "<li id=\"fn-18446744073709551615\">\n|\n</li>\n")
+}
+
+test "HTML: line breaks" {
+    testing::expect(HTML.text_html(TextKind.SoftBreak, "") == "\n")
+    testing::expect(HTML.text_html(TextKind.HardBreak, "") == "<br>\n")
+    testing::expect(XHTML.text_html(TextKind.HardBreak, "") == "<br />\n")
+}
+
+test "HTML: lists" {
+    testing::expect(
+        HTML.block_tags(Block.OrderedList{ start: 1, tight: true, delimiter: '.' })
+        == "<ol>\n|</ol>\n",
+    )
+    testing::expect(
+        HTML.block_tags(Block.OrderedList{ start: 0, tight: true, delimiter: '.' })
+        == "<ol start=\"0\">\n|</ol>\n",
+    )
+    testing::expect(HTML.block_tags(Block.ListItem{ task: null }) == "<li>|</li>\n")
+    let input = "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled"
+    let open = Task{ mark: ' ', offset: 0 }
+    let done = Task{ mark: 'X', offset: 0 }
+    testing::expect(HTML.block_tags(Block.ListItem{ task: open }) == "${input}>|</li>\n")
+    testing::expect(HTML.block_tags(Block.ListItem{ task: done }) == "${input} checked>|</li>\n")
+    testing::expect(
+        XHTML.block_tags(Block.ListItem{ task: open }) == "${input}=\"true\" />|</li>\n",
+    )
+    testing::expect(
+        XHTML.block_tags(Block.ListItem{ task: done })
+        == "${input}=\"true\" checked=\"true\" />|</li>\n",
+    )
+}
+
+test "HTML: blocks with details" {
+    testing::expect(HTML.block_tags(Block.Heading{ level: 6 }) == "<h6>|</h6>\n")
+    testing::expect(XHTML.block_tags(Block.ThematicBreak) == "<hr />\n|")
+    testing::expect(
+        HTML.block_tags(Block.TableHeaderCell{ align: Align.Unspecified }) == "<th>|</th>\n",
+    )
+    testing::expect(
+        HTML.block_tags(Block.TableCell{ align: Align.Right }) == "<td align=\"right\">|</td>\n",
+    )
+    testing::expect(
+        HTML.block_tags(Block.Admonition{ kind: AdmonitionKind.Tip })
+        == "<div class=\"admonition-tip\"><p class=\"admonition-title\">tip</p>|</div>\n",
+    )
+    testing::expect(HTML.block_tags(Block.BlankLines{ count: 1 }) == "|")
+    testing::expect(HTML.block_tags(Block.BlankLines{ count: 3 }) == "<br>\n<br>\n|")
+    testing::expect(XHTML.block_tags(Block.BlankLines{ count: 2 }) == "<br/>\n|")
+    testing::expect(
+        HTML.block_tags(Block.Footnote{ id: 2, reference_count: 2, label: raw_attribute("x") })
+        == """
+            <li id="fn-2">
+            |<a href="#fnref-2-1" class="footnote-backref">&#8617;</a> <a href="#fnref-2-2" class="footnote-backref">&#8617;</a>
+            </li>
+
+            """,
+    )
+}
+
+fn code_block_tags(language: String) String {
+    return HTML.block_tags(
+        Block.CodeBlock{
+            info: raw_attribute(language),
+            language: raw_attribute(language),
+            fence: '`',
+        },
+    )
+}
+
+test "HTML: the language of a code block" {
+    testing::expect(code_block_tags("") == "<pre><code>|</code></pre>\n")
+    testing::expect(
+        code_block_tags("c\"") == "<pre><code class=\"language-c&quot;\">|</code></pre>\n",
+    )
+    testing::expect(
+        code_block_tags("language-c") == "<pre><code class=\"language-c\">|</code></pre>\n",
+    )
+}
+
+fn link_span(destination: String, title: String) Span {
+    return Span.Link{
+        destination: raw_attribute(destination),
+        title: raw_attribute(title),
+        autolink: false,
+    }
+}
+
+test "HTML: links" {
+    testing::expect(HTML.span_tags(link_span("/u", "")) == "<a href=\"/u\">|</a>")
+    testing::expect(
+        HTML.span_tags(link_span("/\u{E9} [\"\\a&b", "<'&amp;"))
+        == "<a href=\"/%C3%A9%20%5B%22%5Ca&amp;b\" title=\"&lt;&#x27;&amp;\">|</a>",
+    )
+    testing::expect(
+        HTML.span_tags(link_span("~-_.+!*(),%#@?=;:/$aZ9", ""))
+        == "<a href=\"~-_.+!*(),%#@?=;:/$aZ9\">|</a>",
+    )
+    // An entity's characters are escaped as the URL's own are.
+    testing::expect(
+        HTML.span_tags(link_span("&eacute;&amp;&#0;", ""))
+        == "<a href=\"%C3%A9&amp;%EF%BF%BD\">|</a>",
+    )
+    // A NUL isn't.
+    testing::expect(HTML.span_tags(link_span("a\0", "")) == "<a href=\"a\u{FFFD}\">|</a>")
+    let verbatim = HtmlOptions{ verbatim_entities: true, .. }
+    testing::expect(verbatim.span_tags(link_span("&eacute;", "")) == "<a href=\"&eacute;\">|</a>")
+}
+
+test "HTML: other spans with details" {
+    testing::expect(
+        HTML.span_tags(Span.WikiLink{ target: raw_attribute("a <b>") })
+        == "<x-wikilink data-target=\"a &lt;b&gt;\">|</x-wikilink>",
+    )
+    testing::expect(
+        HTML.span_tags(Span.FootnoteReference{ id: 3, reference: 2, label: raw_attribute("x") })
+        == "<sup><a href=\"#fn-3\" id=\"fnref-3-2\">3</a></sup>|",
+    )
+    testing::expect(
+        HTML.span_tags(Span.DisplayMath) == "<x-equation type=\"display\">|</x-equation>",
+    )
+}
+
+test "HTML: an image's description is plain text" {
+    for xhtml in [false, true] {
+        var html = HtmlRenderer.new(HtmlOptions{ xhtml: xhtml, .. })
+        let outer = Span.Image{ source: raw_attribute("a b"), title: raw_attribute("t") }
+        let inner = Span.Image{ source: raw_attribute("c"), title: raw_attribute("u") }
+        try html->enter_span(outer)
+        try html->enter_span(Span.Emphasis)
+        try html->text(TextKind.Normal, "x", false)
+        try html->leave_span(Span.Emphasis)
+        try html->text(TextKind.SoftBreak, "", false)
+        try html->enter_span(inner)
+        try html->text(TextKind.Html, "<b>", false)
+        try html->leave_span(inner)
+        try html->text(TextKind.HardBreak, "", false)
+        try html->leave_span(outer)
+        try html->enter_span(Span.Strong)
+        let end: String
+        if xhtml {
+            end = " />"
+        } else {
+            end = ">"
+        }
+        testing::expect(
+            html.out == "<img src=\"a%20b\" alt=\"x &lt;b&gt; \" title=\"t\"${end}<strong>",
+        )
+    }
+}

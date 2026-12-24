@@ -1,0 +1,30 @@
+import std::testing
+
+test "named entities" {
+    testing::expect(entity_lookup("amp") == [0x26, 0])
+    testing::expect(entity_lookup("AMP") == [0x26, 0])
+    testing::expect(entity_lookup("NewLine") == [0x0A, 0])
+    testing::expect(entity_lookup("ngE") == [0x2267, 0x338])
+    testing::expect(entity_lookup("Afr") == [0x1D504, 0])
+    testing::expect(entity_lookup("CounterClockwiseContourIntegral") == [0x2233, 0])
+}
+
+test "what is no entity's whole name" {
+    for name in ["", "a", "am", "ampx", "Amp", "sup4", "zzz", "0", "amp 26", "26"] {
+        testing::expect(entity_lookup(name) == null)
+    }
+}
+
+test "every line of the table is found by its name" {
+    var count: usize = 0
+    var previous = ""
+    for line in ENTITY_MAP.lines() {
+        let space: usize = line.index_of(" ") ?? 0
+        let name: String = line[..<space]
+        testing::expect(previous < name)
+        testing::expect(entity_lookup(name) == parse_code_points("${line[(space + 1)..]}\n"))
+        previous = name.clone()
+        count += 1
+    }
+    testing::expect(count == 2125)
+}

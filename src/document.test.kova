@@ -1,0 +1,91 @@
+import std::testing
+
+// Notes the events, one letter pair or text after the other, and stops the parser at a text.
+struct EventLog implements Handler {
+    out: String = "",
+    stop_at: String = "nothing",
+}
+
+fn (log: mut EventLog)->enter_block(block: Block) !Stopped {
+    match block {
+        Block.Document => log.out->append("(doc ")
+        Block.CodeBlock => {
+            for piece in block.info.pieces() {
+                log.out->append("<${piece.text}>")
+            }
+            log.out->append("[${block.language.raw}] ${block.fence ?? '-'} ")
+        }
+        Block.Footnote => {
+            log.out->append("(${block.id} x${block.reference_count} ${block.label.raw} ")
+        }
+        Block.FootnoteSection => log.out->append("(notes ")
+        Block.Paragraph => log.out->append("(p ")
+        _ => log.out->append("(")
+    }
+}
+
+fn (log: mut EventLog)->leave_block(_: Block) !Stopped {
+    log.out->append(")")
+}
+
+fn (log: mut EventLog)->enter_span(span: Span) !Stopped {
+    match span {
+        Span.FootnoteReference => log.out->append("{${span.id}.${span.reference}")
+        _ => log.out->append("{")
+    }
+}
+
+fn (log: mut EventLog)->leave_span(_: Span) !Stopped {
+    log.out->append("}")
+}
+
+fn (log: mut EventLog)->text(_: TextKind, text: String, _: bool) !Stopped {
+    if text == log.stop_at {
+        return Stopped.ByHandler
+    }
+    log.out->append(text)
+}
+
+fn (options: Options).events(markdown: String) String {
+    var parser = Parser<EventLog>.new(options, EventLog{ .. })
+    testing::expect(parser->parse(markdown).error == null)
+    return parser.handler.out
+}
+
+test "an empty document" {
+    testing::expect(COMMONMARK.events("") == "(doc )")
+    testing::expect(COMMONMARK.events("[a]: b\n") == "(doc )")
+}
+
+test "a handler can stop the parser, which can then parse again" {
+    var parser = Parser<EventLog>.new(COMMONMARK, EventLog{ stop_at: "b", .. })
+    testing::expect(parser->parse("a\n\n- b\n\nc").error == Stopped.ByHandler)
+    testing::expect(parser.handler.out == "(doc (p a)((")
+    parser.handler.out->clear()
+    testing::expect(parser->parse("[a]: b\n\nd").error == null)
+    testing::expect(parser.handler.out == "(doc (p d))")
+}
+
+test "the info string of a fence" {
+    testing::expect(
+        COMMONMARK.events("~~~  a\\*b &amp; c  \nd") == "(doc <a><*b ><&amp;>< c>[a\\*b] 126 d\n))",
+    )
+    testing::expect(COMMONMARK.events("    a") == "(doc [] 45 a\n))")
+}
+
+test "a NUL in code or HTML comes twice, as in md4c" {
+    testing::expect(COMMONMARK.events("<!--a\0b\0-->") == "(doc (<!--a\0\0b\0\0-->\n))")
+}
+
+test "footnotes come at the end in the order of their first references" {
+    let footnotes = Options{ footnotes: true, .. }
+    testing::expect(
+        footnotes.events("[^b] [^a] [^b]\n\n[^a]: x\ny [^c]\n\n[^b]: z\n[^c]: w\n\n[^d]: unused")
+        == "(doc (p {1.1} {2.1} {1.2})(notes (1 x2 b z)(2 x1 a x\ny {3.1})(3 x1 c w)))",
+    )
+    testing::expect(footnotes.events("[^a]: x") == "(doc )")
+}
+
+test "a list item with a paragraph and a quote" {
+    testing::expect(COMMONMARK.events("- a\n  > b") == "(doc ((a((p b)))))")
+}

@@ -1,0 +1,37 @@
+import std::testing
+
+fn whole_entity(text: String) bool {
+    return scan_entity(text, 0, text.len()) == text.len()
+}
+
+test "entities with names, known or not" {
+    testing::expect(whole_entity("&amp;"))
+    testing::expect(whole_entity("&nosuchname1;"))
+    testing::expect(!whole_entity("&a;"))
+    testing::expect(!whole_entity("&1a;"))
+    testing::expect(!whole_entity("&;"))
+    testing::expect(!whole_entity("&a-b;"))
+    testing::expect(whole_entity("&${"a".repeat(48)};"))
+    testing::expect(!whole_entity("&${"a".repeat(49)};"))
+}
+
+test "entities with numbers" {
+    testing::expect(whole_entity("&#1234567;"))
+    testing::expect(!whole_entity("&#12345678;"))
+    testing::expect(!whole_entity("&#;"))
+    testing::expect(!whole_entity("&#1a;"))
+    testing::expect(whole_entity("&#x10fFfF;"))
+    testing::expect(whole_entity("&#Xa;"))
+    testing::expect(!whole_entity("&#x1234567;"))
+    testing::expect(!whole_entity("&#x;"))
+    testing::expect(!whole_entity("&#xg;"))
+}
+
+test "an entity ends before the limit" {
+    testing::expect(scan_entity("x&lt;y", 1, 6) == 5)
+    testing::expect(scan_entity("x&lt;y", 1, 5) == 5)
+    testing::expect(scan_entity("x&lt;y", 1, 4) == null)
+    for text in ["&", "&#", "&#x", "&#x1", "&lt"] {
+        testing::expect(scan_entity(text, 0, text.len()) == null)
+    }
+}

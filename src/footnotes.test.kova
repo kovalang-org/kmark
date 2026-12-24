@@ -1,0 +1,73 @@
+import std::testing
+
+// Stores the definitions that `text` starts with, and returns how many lines each took.
+fn (footnotes: mut Footnotes)->define_all(text: String) List<usize> {
+    let lines: List<Line> = split_quoted_lines(text)
+    var counts = List<usize>.new()
+    var next: usize = 0
+    for next < lines.len() && starts_footnote_definition(text, lines[next]) {
+        let count: usize = footnotes->take_footnote_definition(text, lines[next..])
+        if count == 0 {
+            break
+        }
+        counts->push(count)
+        next += count
+    }
+    footnotes.table->build(text)
+    return counts
+}
+
+fn (footnotes: Footnotes).contents(text: String, index: usize) String {
+    let def: FootnoteDef = footnotes.defs[index]
+    var out = ""
+    for line in footnotes.lines[def.first_line..<(def.first_line + def.line_count)] {
+        out->append("${text[line.start..<line.end]}|")
+    }
+    return out
+}
+
+test "footnote labels" {
+    testing::expect(scan_footnote_label("[^ab]", 2) == 4)
+    for text in ["[^]", "[^a b]", "[^a[b]", "[^ab", "[^"] {
+        testing::expect(scan_footnote_label(text, 2) == null)
+    }
+    testing::expect(scan_footnote_label("${"a".repeat(76)}]", 0) == 76)
+    testing::expect(scan_footnote_label("${"a".repeat(77)}]", 0) == null)
+}
+
+test "a definition takes the paragraph up to the next one" {
+    let text = "> [^a]:  one\n> two\n> [^b]:\n> three\n> [^c] four\n> [^d]:"
+    var footnotes = Footnotes{ .. }
+    testing::expect(footnotes->define_all(text) == List<usize>.from([2, 3, 1]))
+    testing::expect(footnotes.contents(text, 0) == "one|two|")
+    // The first line is left out if it has no text, unless it is the only one.
+    testing::expect(footnotes.contents(text, 1) == "three|[^c] four|")
+    testing::expect(footnotes.contents(text, 2) == "|")
+}
+
+test "what is no footnote definition" {
+    for text in ["[^a]", "[^a] :", "[^]: x", "[^a b]: x", "[^${"a".repeat(77)}]: x"] {
+        var footnotes = Footnotes{ .. }
+        let lines: List<Line> = split_quoted_lines(text)
+        testing::expect(footnotes->take_footnote_definition(text, lines) == 0)
+        testing::expect(footnotes.defs.len() == 0 && footnotes.table.labels.len() == 0)
+    }
+}
+
+test "footnotes are numbered by their first reference" {
+    let text = "[^a]: 1\n[^b]: 2\n[^c]: 3\n[^A]: 4"
+    var footnotes = Footnotes{ .. }
+    footnotes->define_all(text)
+    var seen = ""
+    for label in ["C", "a", "c", "x"] {
+        let found: ?FootnoteReference = footnotes->reference(text, label)
+        if found == null {
+            seen->append("none ")
+        } else {
+            seen->append("${found.id}.${found.reference} ")
+        }
+    }
+    testing::expect(seen == "1.1 2.1 1.2 none ")
+    testing::expect(footnotes.order == List<usize>.from([2, 0]))
+    testing::expect(footnotes.defs[1].id == 0)
+}

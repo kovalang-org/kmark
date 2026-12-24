@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Check a converter against md4c: its test suites, then byte-for-byte output (needs tools/fetch-md4c.sh).
+
+Suites: every examples file in md4c's test/ with the options each example names, and test/pathological-tests.py.
+Comparisons with md2html's own output, under several sets of options: every suite input, md4c's own Markdown files,
+every entity, reference and length at a limit, code point beside `*`, code point in a label and pair of bytes that isn't
+UTF-8, an input for each guard against slow input (tools/slow_inputs.py), and any --document.
+Exit status: 0 all pass, 1 some fail, 2 can't run.
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import os
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import md4c_oracle as oracle
+import slow_inputs
+
+TIMEOUT = 5  # seconds of processor time for an input: the limit of pathological-tests.py
+LARGE_TIMEOUT = 60  # for whole documents
+
+NOT_ALWAYS = {"--fcollapse-whitespace", "--fhard-soft-breaks", "--funderline", "--fsubscripts", "--fspoilers"}
+MODES = {  # name: arguments
+    "CommonMark": [],
+    "GitHub": ["--github"],
+    "many extensions": [option for option in oracle.EXTENSIONS if option not in NOT_ALWAYS],
+    "all extensions, XHTML": oracle.EXTENSIONS + ["--xhtml"],
+    "all options": oracle.EXTENSIONS + oracle.SUPPRESSIONS + oracle.RENDERING,
+}
+
+
+class Report:
+    def __init__(self, show, jobs):
+        self.show = show
+        self.jobs = jobs
+        self.failed = 0
+
+    def group(self, title, cases):
+        """Run cases of (name, function returning None or what is wrong); print each failure and the counts."""
+        passed = failed = 0
+        with ThreadPoolExecutor(self.jobs) as pool:
+            for name, problem in pool.map(lambda case: (case[0], case[1]()), cases):
+                if problem is None:
+                    passed += 1
+                    continue
+                failed += 1
+                if failed <= self.show:
+                    print(f"FAIL {title}: {name}\n" + "\n".join("    " + line for line in problem.split("\n")))
+                else:
+                    print(f"FAIL {title}: {name} (raise --show for its diff)")
+        print(f"{title}: {passed} of {passed + failed} pass", flush=True)
+        self.failed += failed
+
+
+def example_name(file, example):
+    return f"{file} example {example['example']} (lines {example['start_line']}-{example['end_line']}), " \
+           f"{example['section']}"
+
+
+def with_input(problem, markdown):
+    return f"input: {oracle.visible(markdown[:400])}{'…' if len(markdown) > 400 else ''}\n{problem}"
+
+
+def suite_cases(program, file, normalize):
+    for example in oracle.examples(file):
+        def check(example=example):
+            markdown = example["markdown"].encode()
+            output, error = oracle.run(program + example["options"], markdown, TIMEOUT, cpu=True)
+            if error:
+                return with_input(error, markdown)
+            # As md4c's script compares.
+            found = normalize(output.decode("utf-8", "surrogateescape"))
+            expected = normalize(example["html"])
+            return None if found == expected else with_input(oracle.diff(expected.encode(), output), markdown)
+        yield example_name(file, example), check
+
+
+def pathological_cases(program, tests):
+    for name, (text, pattern, *options) in tests.items():
+        def check(text=text, pattern=pattern, options=options):
+            markdown = text.encode()
+            output, error = oracle.run(program + options, markdown, TIMEOUT, cpu=True)
+            if error:
+                return with_input(error, markdown)
+            if not pattern.search(output.decode("utf-8", "surrogateescape")):
+                return with_input(f"output doesn't match {pattern.pattern[:200]}\n  {oracle.visible(output[:400])}", markdown)
+            return None
+        yield name, check
+
+
+def compared(args, name, markdown, modes, timeout=TIMEOUT):
+    for mode, options in modes.items():
+        def check(options=options):
+            expected, error = oracle.run(args.md2html + options, markdown, LARGE_TIMEOUT, cpu=True)
+            if error:
+                return with_input(f"md2html itself: {error}", markdown)
+            output, error = oracle.run(args.program + options, markdown, timeout, cpu=True)
+            if error:
+                return with_input(error, markdown)
+            if output != expected:
+                return with_input(oracle.diff(expected, output, ("md2html", "program")), markdown)
+            return None
+        yield f"{name}, {mode}", check
+
+
+def table_documents():
+    """Mostly one short paragraph for each entry of a table of md4c's, so that a wrong entry shows as one line of a diff."""
+    yield "every entity", "".join(
+        f"{name[1:-1]} {name} {name[:-1]} [a](/{name})\n\n" for name in oracle.entities()).encode()
+    edges = [edge + near for edge in (1, 0x80, 0x800, 0xD800, 0xE000, 0x10000, 0x110000, 10**6, 10**7, 16**5, 16**6)
+             for near in (-1, 0, 1)] + [10**8, 16**7, 2**32 + 65]
+    yield "limits on lengths", limits_document()
+    yield "numeric character references", "".join(
+        f"{n} &#{n}; &#0{n}; &#x{n:x}; &#X0{n:X};\n\n" for n in edges).encode()
+    points = [chr(i) for i in range(1, 0x110000) if not 0xD800 <= i < 0xE000]
+    folding = [c for c in points if c.casefold() != c or c.lower() != c or c.upper() != c]
+    # Each code point against what Python folds it to, which may come from another version of Unicode: where they differ,
+    # md4c finds no definition, and so must the program.
+    yield "every code point with case in a label", "".join(
+        f"[x{c}]\n\n[x{c.casefold()}]: /{ord(c):x}\n\n" for c in folding).encode()
+    yield "every code point beside `*`", "".join(
+        f"{ord(c):x} a*{c}b* *b{c}*a\n\n" for c in points if c not in "\r\n").encode()
+    pairs = [bytes([a, b]) for a in range(0x80, 0x100) for b in range(0x100) if b not in b"\r\n"]
+    yield "every pair of bytes from 0x80 on beside `*`", b"".join(
+        b"a*" + pair + b"b* *b" + pair + b"*a " + pair + b"*b*" + pair + b"\n\n" for pair in pairs)
+    yield "every pair of bytes from 0x80 on in a label and a link", b"".join(
+        b"[" + pair + b" x] [y](/" + pair + b" '" + pair + b"')\n\n[" + pair + b"  X]: /u\n\n" for pair in pairs)
+
+
+def limits_document():
+    """One paragraph for each length around each limit md4c sets on one."""
+    def around(limit):
+        return range(limit - 2, limit + 3)
+    out = [f"[a]({'(' * n}{')' * n})" for n in around(32)]
+    out += [f"{'`' * n}a{'`' * n}" for n in around(32)]
+    out += [f"<{'a' * n}:b>" for n in (*around(3), *around(32))]
+    out += [f"<a@{'b' * n}.{'c' * n}> a@{'b' * n}.{'c' * n}" for n in around(63)]
+    out += [f"[{'a' * n}]\n\n[{'a' * n}]: /{n}" for n in around(999)]
+    out += [f"[{'é' * n}]\n\n[{'é' * n}]: /{n}" for n in around(999)]
+    out += [f"[^{'a' * n}] [^{'é' * (n // 2)}]\n\n[^{'a' * n}]: a\n\n[^{'é' * (n // 2)}]: b" for n in around(75)]
+    out += [f"[[{'a' * n}]] [[{'b' * n}|c]] [[{'*' * n}|c]] [[a|{'b' * n}]]" for n in around(100)]
+    out += [f"{'1' * n}. a" for n in around(9)]
+    out += [f"&{'a' * n}; &#{'1' * n}; &#x{'1' * n};" for n in (*range(1, 10), *around(48))]
+    out += [f"{'#' * n} a" for n in around(6)]
+    out += [f"{' ' * n}{start}" for n in range(6) for start in ("- a", "# a", "```", "> a", "<div>", "***", "[^z]: a")]
+    out += [f"a|b\n{'-|' * n}-\nc" for n in range(3)]
+    return "\n\n<!-- -->\n\n".join(out).encode()
+
+
+def command_cases(args):
+    """What the command does with its arguments: standard output, a file written by -o, and whether it fails."""
+    markdown = b"\xef\xbb\xbf# a &copy;\n\n***\n"
+
+    def result(command, arguments, directory):
+        path = Path(directory)
+        (path / "in.md").write_bytes(markdown)
+        (path / "out.html").write_bytes(b"old " * 100)
+        # The environment and the working directory are the same for both programs.
+        done = oracle.subprocess.run([os.path.abspath(command[0]), *command[1:], *arguments], input=b"stdin",
+                                     capture_output=True, timeout=LARGE_TIMEOUT, cwd=path)
+        written = (path / "out.html").read_bytes()
+        output = b"fails" if done.returncode else done.stdout + b"\n-- out.html --\n" + written
+        return output.replace(b'content="md2html"', b'content="kmark"')
+
+    for line in ("", "-", "in.md", "-- in.md", "-f", "-x in.md", "-fx in.md", "-xf --html-title=T&<t> --html-css=c.css in.md",
+                 "--full-html --html-css= in.md", "--html-title=t in.md", "-o out.html in.md", "-oout.html in.md",
+                 "--output=out.html -f in.md", "-o - in.md", "--commonmark --gfm in.md", "none.md", "in.md in.md", "--nosuch",
+                 "-z", "-o", "--html-title", "--ftables=x", "-o none/out.html in.md"):
+        def check(line=line):
+            with tempfile.TemporaryDirectory() as directory:
+                expected = result(args.md2html, line.split(), directory)
+                output = result(args.program, line.split(), directory)
+            return None if output == expected else oracle.diff(expected, output, ("md2html", "program"))
+        yield f"`{line}`", check
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    oracle.add_program_arguments(parser)
+    parser.add_argument("--document", action="append", default=[], type=Path, metavar="FILE",
+                        help="also compare on this file (may be repeated)")
+    parser.add_argument("--jobs", type=int, default=4, help="programs to run at once (default: 4)")
+    parser.add_argument("--show", type=int, default=10, metavar="N", help="diffs to print in each group (default: 10)")
+    args = parser.parse_args()
+    oracle.check_programs(args)
+    documents = [(path.name, path.read_bytes()) for path in args.document]
+
+    report = Report(args.show, args.jobs)
+    normalize = oracle.md4c_module("normalize").normalize_html
+    pathological = oracle.md4c_module("pathological-tests").pathological
+    for file in oracle.suites():
+        report.group(file, suite_cases(args.program, file, normalize))
+    report.group("pathological-tests.py", pathological_cases(args.program, pathological))
+
+    def suite_inputs():
+        for file in oracle.suites():
+            for example in oracle.examples(file):
+                modes = {"its options": example["options"], **MODES} if example["options"] else MODES
+                yield from compared(args, example_name(file, example), example["markdown"].encode(), modes)
+        for name, (text, _, *options) in pathological.items():
+            yield from compared(args, f"pathological-tests.py: {name}", text.encode(), {"its options": options})
+    report.group("same bytes as md2html, suite inputs", suite_inputs())
+
+    def whole_files():
+        for path in sorted([*oracle.MD4C_DIR.glob("*.md"), *(oracle.MD4C_DIR / "test").glob("*.txt")]):
+            yield from compared(args, path.name, path.read_bytes(), MODES, LARGE_TIMEOUT)
+        for name, markdown in documents:
+            yield from compared(args, name, markdown, MODES, LARGE_TIMEOUT)
+        for name, markdown in table_documents():
+            yield from compared(args, name, markdown, MODES, LARGE_TIMEOUT)
+    report.group("same bytes as md2html, documents and tables", whole_files())
+
+    def guards():
+        for guard in slow_inputs.guards():
+            yield from compared(args, guard.name, guard.markdown, {" ".join(guard.options) or "CommonMark": guard.options},
+                                slow_inputs.TIMEOUT)
+    report.group("same bytes as md2html, guards against slow input", guards())
+    report.group("same as md2html, the command", command_cases(args))
+
+    print("\nNot run:\n  prog-tests.py: tests md4c's own test scripts")
+    print(f"\n{report.failed} failed" if report.failed else "\nall pass")
+    sys.exit(1 if report.failed else 0)
+
+
+if __name__ == "__main__":
+    main()

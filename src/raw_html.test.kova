@@ -1,0 +1,127 @@
+import std::testing
+
+// A line for each line of `text`, without the `> ` that may start it.
+fn split_quoted_lines(text: String) List<Line> {
+    var lines = List<Line>.new()
+    var start: usize = 0
+    for line in text.lines() {
+        let prefix: usize = line.len() - line.trim_prefix("> ").len()
+        lines->push(Line{ start: start + prefix, end: start + line.len(), .. })
+        start += line.len() + 1
+    }
+    return lines
+}
+
+fn find_html(text: String) ?String {
+    let lines: List<Line> = split_quoted_lines(text)
+    var horizons = HtmlHorizons{ .. }
+    let last: usize = lines.len() - 1
+    let start: usize = lines[0].start
+    let end: ?usize = horizons->scan_html_any(text, lines, start, lines[last].end)
+    if end == null {
+        return null
+    }
+    return text[start..<end].clone()
+}
+
+fn is_whole_html(text: String) bool {
+    return find_html(text) == text
+}
+
+test "HTML tags" {
+    for text in [
+        "<a>",
+        "<a/>",
+        "<a  />",
+        "<b2-c/>",
+        "</a>",
+        "</a >",
+        "</a/>",
+        "<a b>",
+        "<a _b:c.d-e = f/g/>",
+        "<a b=c>",
+        "<a b='\"' c=\"'>\">",
+        "<a b=c d>",
+        "<a\n b='c\nd'\n>",
+        "<a b=c\nd>",
+        "<a b\n=\nc>",
+    ] {
+        testing::expect(is_whole_html(text))
+    }
+}
+
+test "what is no HTML tag" {
+    for text in [
+        "<",
+        "</",
+        "< a>",
+        "<1>",
+        "<a",
+        "<a/ >",
+        "</a b>",
+        "<a b='c'd>",
+        "<a =b>",
+        "<a b= >",
+        "<a b=`>",
+        "<a b=c\"d>",
+        "<a b='c>",
+        "<a *b>",
+        "<a:b>",
+        "<é>",
+    ] {
+        testing::expect(find_html(text) == null)
+    }
+}
+
+test "a tag goes on in the next line of its block" {
+    testing::expect(is_whole_html("<a\n> b>") == true)
+    testing::expect(find_html("> <a\n> b='c\n> d'>e") == "<a\n> b='c\n> d'>")
+}
+
+test "without lines a tag ends on its own line" {
+    testing::expect(scan_html_tag("<a b> c", [], 0, 7) == 5)
+    testing::expect(scan_html_tag("<a\nb>", [], 0, 5) == null)
+}
+
+test "a tag ends before the limit" {
+    testing::expect(scan_html_tag("<a b>", [], 0, 5) == 5)
+    testing::expect(scan_html_tag("<a b>", [], 0, 4) == null)
+}
+
+test "HTML comments" {
+    testing::expect(is_whole_html("<!-- a\nb -->"))
+    testing::expect(is_whole_html("<!-->"))
+    testing::expect(is_whole_html("<!--->"))
+    testing::expect(find_html("<!-- a -- b --> -->") == "<!-- a -- b -->")
+    testing::expect(find_html("<!--") == null)
+    testing::expect(find_html("<!--\n-->") == null)
+    testing::expect(find_html("<!-- a --") == null)
+    testing::expect(find_html("<!-- a --\n>") == null)
+}
+
+test "processing instructions, declarations and CDATA" {
+    testing::expect(is_whole_html("<?php a > b\n?>"))
+    testing::expect(find_html("<?>") == null)
+    testing::expect(is_whole_html("<??>"))
+    testing::expect(is_whole_html("<!X>"))
+    testing::expect(is_whole_html("<!doctype\nhtml>"))
+    testing::expect(find_html("<!1>") == null)
+    testing::expect(is_whole_html("<![CDATA[ ]] > \n]]>"))
+    testing::expect(is_whole_html("<![CDATA[]]>"))
+    testing::expect(find_html("<![cdata[]]>") == null)
+}
+
+test "a closer that wasn't found isn't searched for again" {
+    let text = "<!-- <!-- <? ?>"
+    let lines: List<Line> = split_quoted_lines(text)
+    var horizons = HtmlHorizons{ .. }
+    testing::expect(horizons->scan_html_any(text, lines, 0, text.len()) == null)
+    testing::expect(horizons.comment + 2 == text.len())
+    testing::expect(horizons->scan_html_any(text, lines, 5, text.len()) == null)
+    // Each closer has its own horizon.
+    testing::expect(horizons->scan_html_any(text, lines, 10, text.len()) == text.len())
+    // A later block is searched.
+    let later = "${text}\n\n<!-- -->"
+    let last_line: [_]Line = [Line{ start: 17, end: 25, .. }]
+    testing::expect(horizons->scan_html_any(later, last_line, 17, 25) == 25)
+}

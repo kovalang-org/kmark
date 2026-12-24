@@ -1,0 +1,177 @@
+import std
+
+// Unicode: classes of characters, case folding and decoding (md4c.c, "Unicode Support").
+
+// Binary search in one of the maps of `unicode_table.kova`. Returns the index of the entry that
+// holds `code_point`, for a range its first one, or null.
+fn find_in_map(map: []u32, code_point: u32) ?usize {
+    var low: usize = 0
+    var high: usize = map.len()
+    for low < high {
+        var first: usize = low + (high - low) / 2
+        var last: usize = first
+        if (map[first] & RANGE_FIRST) != 0 {
+            last += 1
+        } else if (map[first] & RANGE_LAST) != 0 {
+            first -= 1
+        }
+        if code_point < (map[first] & CODE_POINT_BITS) {
+            high = first
+        } else if code_point > (map[last] & CODE_POINT_BITS) {
+            low = last + 1
+        } else {
+            return first
+        }
+    }
+    return null
+}
+
+fn is_unicode_whitespace(code_point: u32) bool {
+    if code_point <= 0x7F {
+        return is_whitespace(u8(code_point))
+    }
+    return find_in_map(WHITESPACE_MAP, code_point) != null
+}
+
+fn is_unicode_punct(code_point: u32) bool {
+    if code_point <= 0x7F {
+        return is_punct(u8(code_point))
+    }
+    return find_in_map(PUNCT_MAP, code_point) != null
+}
+
+struct FoldInfo {
+    code_points: [3]u32,
+    count: usize,
+}
+
+// What `code_point` becomes under Unicode's full case folding, itself if nothing else.
+fn get_unicode_fold_info(code_point: u32) FoldInfo {
+    if code_point <= 0x7F {
+        var lower: u32 = code_point
+        if code_point >= 0x41 && code_point <= 0x5A {
+            lower += 0x20
+        }
+        return FoldInfo{ code_points: [lower, 0, 0], count: 1 }
+    }
+    let one: ?FoldInfo = fold_with(FOLD_MAP_1, FOLD_MAP_1_DATA, 1, code_point)
+    if one != null {
+        return one
+    }
+    let two: ?FoldInfo = fold_with(FOLD_MAP_2, FOLD_MAP_2_DATA, 2, code_point)
+    if two != null {
+        return two
+    }
+    let three: ?FoldInfo = fold_with(FOLD_MAP_3, FOLD_MAP_3_DATA, 3, code_point)
+    if three != null {
+        return three
+    }
+    return FoldInfo{ code_points: [code_point, 0, 0], count: 1 }
+}
+
+// Folds `code_point` if it is in `map`, whose entries each have `count` code points in `data`.
+fn fold_with(map: []u32, data: []u32, count: usize, code_point: u32) ?FoldInfo {
+    let found: ?usize = find_in_map(map, code_point)
+    if found == null {
+        return null
+    }
+    var info = FoldInfo{ code_points: [0, 0, 0], count: count }
+    for i in 0..<count {
+        info.code_points[i] = data[found * count + i]
+    }
+    if (map[found] & RANGE_FIRST) != 0 {
+        let first: u32 = map[found] & CODE_POINT_BITS
+        if first + 1 == info.code_points[0] {
+            // Every second code point of the range folds, to the one after it.
+            info.code_points[0] = code_point + 1 - ((code_point - first) & 1)
+        } else {
+            info.code_points[0] += code_point - first
+        }
+    }
+    return info
+}
+
+struct DecodedChar implements std::Equality {
+    code_point: u32,
+    size: usize,
+}
+
+fn is_utf8_tail(b: u8) bool {
+    return (b & 0xC0) == 0x80
+}
+
+// A byte that belongs to no character, as a number past all of Unicode: md4c's `char` is signed.
+// So 0xA0 alone is no U+00A0, which would be whitespace.
+fn broken_byte(b: u8) u32 {
+    return 0xFFFF_FF00 | u32(b)
+}
+
+// The character at `off`. As in md4c, overlong forms and surrogates decode too.
+fn decode_unicode(text: String, off: usize) DecodedChar {
+    let lead: u8 = text[off]
+    let left: usize = text.len() - off
+    if lead <= 0x7F {
+        return DecodedChar{ code_point: u32(lead), size: 1 }
+    }
+    if (lead & 0xE0) == 0xC0 {
+        if left > 1 && is_utf8_tail(text[off + 1]) {
+            return DecodedChar{
+                code_point: join_utf8(u32(lead & 0x1F), text[(off + 1)..<(off + 2)]),
+                size: 2,
+            }
+        }
+    } else if (lead & 0xF0) == 0xE0 {
+        if left > 2 && is_utf8_tail(text[off + 1]) && is_utf8_tail(text[off + 2]) {
+            return DecodedChar{
+                code_point: join_utf8(u32(lead & 0x0F), text[(off + 1)..<(off + 3)]),
+                size: 3,
+            }
+        }
+    } else if (lead & 0xF8) == 0xF0 {
+        if (
+            left > 3
+            && is_utf8_tail(text[off + 1])
+            && is_utf8_tail(text[off + 2])
+            && is_utf8_tail(text[off + 3])
+        ) {
+            return DecodedChar{
+                code_point: join_utf8(u32(lead & 0x07), text[(off + 1)..<(off + 4)]),
+                size: 4,
+            }
+        }
+    }
+    return DecodedChar{ code_point: broken_byte(lead), size: 1 }
+}
+
+// The code point of the character that ends before `off`, which must not be 0.
+fn decode_unicode_before(text: String, off: usize) u32 {
+    let last: u8 = text[off - 1]
+    if last <= 0x7F {
+        return u32(last)
+    }
+    if is_utf8_tail(last) {
+        if off > 1 && (text[off - 2] & 0xE0) == 0xC0 {
+            return join_utf8(u32(text[off - 2] & 0x1F), text[(off - 1)..<off])
+        }
+        if off > 2 && (text[off - 3] & 0xF0) == 0xE0 && is_utf8_tail(text[off - 2]) {
+            return join_utf8(u32(text[off - 3] & 0x0F), text[(off - 2)..<off])
+        }
+        if (
+            off > 3
+            && (text[off - 4] & 0xF8) == 0xF0
+            && is_utf8_tail(text[off - 3])
+            && is_utf8_tail(text[off - 2])
+        ) {
+            return join_utf8(u32(text[off - 4] & 0x07), text[(off - 3)..<off])
+        }
+    }
+    return broken_byte(last)
+}
+
+fn join_utf8(lead_bits: u32, tail: String) u32 {
+    var code_point: u32 = lead_bits
+    for b in tail.bytes() {
+        code_point = (code_point << 6) | u32(b & 0x3F)
+    }
+    return code_point
+}

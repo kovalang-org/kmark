@@ -1,0 +1,65 @@
+import std::testing
+
+test "Markdown to HTML" {
+    let html = HtmlOptions{ .. }
+    testing::expect(to_html("# *a*", COMMONMARK, html) == "<h1><em>a</em></h1>\n")
+    testing::expect(to_html("~~a~~ www.b.c", COMMONMARK, html) == "<p>~~a~~ www.b.c</p>\n")
+    testing::expect(
+        to_html("~~a~~ www.b.c", GITHUB, html)
+        == "<p><del>a</del> <a href=\"http://www.b.c\">www.b.c</a></p>\n",
+    )
+}
+
+test "a byte order mark" {
+    let text = "\u{FEFF}# a"
+    testing::expect(to_html(text, COMMONMARK, HtmlOptions{ .. }) == "<p>\u{FEFF}# a</p>\n")
+    let skip = HtmlOptions{ skip_utf8_bom: true, .. }
+    testing::expect(to_html(text, COMMONMARK, skip) == "<h1>a</h1>\n")
+}
+
+// Joins the parts and checks the size of each.
+fn html_of_parts(markdown: String, options: Options, html: HtmlOptions) String {
+    var out = ""
+    var last_size: usize = PART_SIZE
+    for part in html_parts(markdown, options, html) {
+        testing::expect(last_size >= PART_SIZE && part.len() > 0)
+        last_size = part.len()
+        out->append(part)
+    }
+    return out
+}
+
+test "HTML in parts: sizes around that of a part" {
+    // `<p>` and `</p>` with its line ending take 8 bytes.
+    for size in (PART_SIZE - 10)..=(PART_SIZE + 2) {
+        let one: String = "a".repeat(size)
+        for markdown in [one.clone(), "${one}\n\nb", "${one}\n\n${one}\n\n- c\n"] {
+            let html: String = to_html(markdown, COMMONMARK, HtmlOptions{ .. })
+            testing::expect(html_of_parts(markdown, COMMONMARK, HtmlOptions{ .. }) == html)
+        }
+    }
+}
+
+test "HTML in parts: containers and footnotes over several parts" {
+    var markdown = "\u{FEFF}> 1. a[^0]\n"
+    for i in usize(0)..<4000 {
+        markdown->append(">\n>    - *item* ${i}[^${i}]\n")
+    }
+    markdown->append("\n")
+    for i in usize(0)..<4000 {
+        // Each of the last footnotes is first referred to by the one before.
+        markdown->append("[^${i}]: note ${i} [^${i + 1}]\n\n")
+    }
+    markdown->append("[^4000]: the last\n")
+    for skip in [false, true] {
+        let html = HtmlOptions{ skip_utf8_bom: skip, .. }
+        let whole: String = to_html(markdown, GITHUB, html)
+        testing::expect(whole.len() > 8 * PART_SIZE)
+        testing::expect(html_of_parts(markdown, GITHUB, html) == whole)
+    }
+}
+
+test "HTML in parts: nothing" {
+    testing::expect(html_of_parts("", COMMONMARK, HtmlOptions{ .. }) == "")
+    testing::expect(html_of_parts("[a]: /b\n", COMMONMARK, HtmlOptions{ .. }) == "")
+}

@@ -1,0 +1,706 @@
+import std::math
+
+// The marks: places in a block's text that may start or end a span (md4c.c, "Processing Inlines",
+// up to `md_collect_marks`).
+//
+// `collect_marks` lists them in one pass over the text. `analyze_inlines` then goes over the list,
+// not the text, once for each precedence, skips what is already resolved, and resolves the marks
+// that turn out to be something: alone, as an escape, or in pairs. `process_inlines` sends the
+// text and, at each resolved mark, what that stands for.
+
+// The `char` of a mark that is none: room to split the run of `*` or `_` before it, the later end
+// of a plain autolink, or a mark that something else has taken.
+const DUMMY: u8 = 'D'
+// The last mark, always there and resolved, after the text.
+const END_MARK: u8 = 0x7F
+
+const MAX_CODE_SPAN_MARK: usize = 32
+
+// Stacks of openers in `Marks.openers`. `*` and `_` have six each: three for the runs that can
+// only open, by their size modulo 3, and three for those that can close too.
+const ASTERISK_OPENERS: usize = 0
+const UNDERSCORE_OPENERS: usize = 6
+const TILDE_OPENERS: usize = 12
+const TWO_TILDES_OPENERS: usize = 13
+const BRACKET_OPENERS: usize = 14
+const DOLLAR_OPENERS: usize = 15
+const PIPE_OPENERS: usize = 16
+const CARET_OPENERS: usize = 17
+const EQUAL_OPENERS: usize = 18
+const PLUS_OPENERS: usize = 19
+const OPENER_STACKS: usize = 20
+
+struct Mark {
+    // The byte that makes it a mark, `DUMMY` or `END_MARK`.
+    char: u8,
+    start: usize,
+    end: usize,
+    // The other mark of a pair: of a resolved one or, until links are known, of two brackets.
+    partner: usize = 0,
+    // The next mark in the stack of openers or the queue of `]` it is in. A `[` keeps it, as the
+    // bracket around it.
+    chain: ?usize = null,
+    // What it may be.
+    can_open: bool = false,
+    can_close: bool = false,
+    // What it is.
+    opener: bool = false,
+    closer: bool = false,
+    resolved: bool = false,
+    // Of `*` and `_`: the size of the whole run, before any split, modulo 3.
+    size_mod_3: u8 = 0,
+    // Of `<` and `>`: an autolink and no raw HTML.
+    autolink: bool = false,
+    // Of `<` and `@`.
+    missing_mailto: bool = false,
+    // Of an autolink's closer: its opener was sent. A plain autolink can start before its mark's
+    // place in the list, so that `process_inlines` passes over the opener.
+    entered: bool = false,
+    // Of `[`: there are brackets in it, so it's no label.
+    has_nested: bool = false,
+    // Of `[`: a `]` has been matched with it.
+    paired: bool = false,
+    // Of a resolved `[` or `!`: its place in `Marks.details`.
+    detail: usize = 0,
+}
+
+fn (mark: Mark).size() usize {
+    return mark.end - mark.start
+}
+
+// What a resolved pair of brackets is.
+enum BracketDetail {
+    // Or an image.
+    Link {
+        attributes: LinkAttributes,
+    },
+    WikiLink {
+        target: TextRange,
+    },
+    FootnoteReference {
+        reference: FootnoteReference,
+        label: TextRange,
+    },
+}
+
+struct Marks {
+    list: List<Mark> = List<Mark>.new(),
+    // The bytes that may be a mark, with the extensions in use.
+    chars: ByteSearch,
+    // Those of them that `analyze_link_contents` deals with first, and then.
+    span_chars: ByteSet,
+    autolink_chars: ByteSet,
+    // The tops of the stacks of openers.
+    openers: [OPENER_STACKS]?usize,
+    // Whether anything was put on them since they were last cleared.
+    has_openers: bool = false,
+    // Whether there is a `[`. Without one there is nothing for the first analysis.
+    has_brackets: bool = false,
+    // The queue of `]` that have a `[`.
+    first_closer: ?usize = null,
+    last_closer: ?usize = null,
+    details: List<BracketDetail> = List<BracketDetail>.new(),
+    // The titles of this block's links that take several lines, joined.
+    merged: String = "",
+    // Where each `|` between two cells of the table row is, after `analyze_inlines` in table mode.
+    // Other blocks' inlines leave it alone.
+    cell_boundaries: List<usize> = List<usize>.new(),
+    // The marks of the table row whose cells are being sent, for `take_cell`, and the first of them
+    // that is not before the current cell.
+    row: List<Mark> = List<Mark>.new(),
+    row_index: usize = 0,
+}
+
+fn Marks.new(options: Options, has_nul: bool) Marks {
+    return Marks{
+        chars: ByteSearch.new(options.mark_chars(has_nul)),
+        span_chars: options.span_chars(),
+        autolink_chars: options.autolink_chars(),
+        openers: [OPENER_STACKS]?usize.filled(null),
+        ..
+    }
+}
+
+fn emphasis_stack(char: u8, can_close: bool, size_mod_3: u8) usize {
+    var stack: usize = ASTERISK_OPENERS
+    if char == '_' {
+        stack = UNDERSCORE_OPENERS
+    }
+    if can_close {
+        stack += 3
+    }
+    return stack + usize(size_mod_3)
+}
+
+fn (mark: Mark).opener_stack() usize {
+    match mark.char {
+        '*', '_' => return emphasis_stack(mark.char, mark.can_close, mark.size_mod_3)
+        '~' => {
+            if mark.size() == 1 {
+                return TILDE_OPENERS
+            }
+            return TWO_TILDES_OPENERS
+        }
+        '^' => return CARET_OPENERS
+        '|' => return PIPE_OPENERS
+        '=' => return EQUAL_OPENERS
+        '+' => return PLUS_OPENERS
+        '$' => return DOLLAR_OPENERS
+        '[', '!' => return BRACKET_OPENERS
+        _ => panic("a mark that opens nothing")
+    }
+}
+
+fn (marks: mut Marks)->push_opener(index: usize) {
+    let stack: usize = marks.list[index].opener_stack()
+    marks.list[index].chain = marks.openers[stack]
+    marks.openers[stack] = index
+    marks.has_openers = true
+}
+
+fn (marks: mut Marks)->clear_openers() {
+    if marks.has_openers {
+        marks.openers = [OPENER_STACKS]?usize.filled(null)
+        marks.has_openers = false
+    }
+}
+
+fn (marks: mut Marks)->resolve_range(opener: usize, closer: usize) {
+    let first: mut Mark = mut marks.list[opener]
+    first.partner = closer
+    first.opener = true
+    first.resolved = true
+    let last: mut Mark = mut marks.list[closer]
+    last.partner = opener
+    last.closer = true
+    last.resolved = true
+}
+
+// Removes the mark at `index` and all after it from the stacks, so that no two spans cross.
+fn (marks: mut Marks)->pop_openers(index: usize) {
+    for top in mut marks.openers {
+        for let opener = top {
+            if opener < index {
+                break
+            }
+            top.* = marks.list[opener].chain
+        }
+    }
+}
+
+fn (marks: mut Marks)->disable(start: usize, end: usize) {
+    for mark in mut marks.list[start..<end] {
+        mark.char = DUMMY
+        mark.can_open = false
+        mark.can_close = false
+        mark.opener = false
+        mark.closer = false
+        mark.resolved = false
+    }
+}
+
+fn (options: Options).mark_chars(nul: bool) ByteSet {
+    var chars: ByteSet = options.span_chars()
+    for i, member in options.autolink_chars().members {
+        chars.members[i] = chars.members[i] || member
+    }
+    chars->add("\\`;<>[!]")
+    if nul {
+        chars->add("\0")
+    }
+    if options.tables || options.wiki_links {
+        chars->add("|")
+    }
+    if options.collapse_whitespace {
+        chars->add(" \t\x0B\x0C")
+    }
+    return chars
+}
+
+fn (options: Options).span_chars() ByteSet {
+    var chars = ByteSet.of("&*_")
+    if options.latex_math {
+        chars->add("$")
+    }
+    if options.highlight {
+        chars->add("=")
+    }
+    if options.insert {
+        chars->add("+")
+    }
+    if options.spoilers {
+        chars->add("|")
+    }
+    if options.superscripts {
+        chars->add("^")
+    }
+    if options.strikethrough || options.subscripts {
+        chars->add("~")
+    }
+    return chars
+}
+
+fn (options: Options).autolink_chars() ByteSet {
+    var chars = ByteSet.of("")
+    if options.permissive_email_autolinks {
+        chars->add("@")
+    }
+    if options.permissive_url_autolinks {
+        chars->add(":")
+    }
+    if options.permissive_www_autolinks {
+        chars->add(".")
+    }
+    return chars
+}
+
+// What the search for code spans in a block has seen.
+struct CodeSpanSearch {
+    // By size, from 1, where the last run of backticks was that closed nothing. With `reached_end`
+    // it says that no closer of that size is left, so that many openers don't each scan the rest
+    // of the block. They aren't cleared for the next block: what one says of a later part of the
+    // document makes for one scan more, which clears it.
+    last_closers: [MAX_CODE_SPAN_MARK]usize,
+    reached_end: bool = false,
+}
+
+// The two marks of a code span. They take in the space or line ending next to them if there is one
+// at both sides.
+struct CodeSpan {
+    opener: TextRange,
+    closer: TextRange,
+}
+
+// The code span that the backticks from `start` to `opener_end`, in the first of `lines`, open.
+fn (search: mut CodeSpanSearch)->find_code_span(
+    text: String,
+    lines: []Line,
+    start: usize,
+    opener_end: usize,
+) ?CodeSpan {
+    let size: usize = opener_end - start
+    if size > MAX_CODE_SPAN_MARK {
+        return null
+    }
+    if search.reached_end && search.last_closers[size - 1] < opener_end {
+        return null
+    }
+
+    var line_index: usize = 0
+    var closer_start: usize = opener_end
+    var closer_end: usize = opener_end
+    for {
+        let line: Line = lines[line_index]
+        closer_start = find_byte(text, closer_end, line.end, "`")
+        closer_end = skip_byte(text, closer_start, line.end, '`')
+        let found: usize = closer_end - closer_start
+        if found == size {
+            break
+        }
+        // md4c leaves out the longest size here too: a second pair of that size is then not found.
+        if found > 0 && found < MAX_CODE_SPAN_MARK {
+            search.last_closers[found - 1] = math::max(search.last_closers[found - 1], closer_start)
+        }
+        if closer_end >= line.end {
+            line_index += 1
+            if line_index >= lines.len() {
+                search.reached_end = true
+                search.last_closers[size - 1] = 0
+                return null
+            }
+            closer_end = lines[line_index].start
+        }
+    }
+
+    var span = CodeSpan{
+        opener: TextRange{ start: start, end: opener_end, .. },
+        closer: TextRange{ start: closer_start, end: closer_end, .. },
+    }
+    let line_start: usize = lines[line_index].start
+    let eol_after_opener: bool = opener_end == lines[0].end
+    let eol_before_closer: bool = closer_start == line_start
+    if (
+        (eol_after_opener || text[opener_end] == ' ')
+        && (eol_before_closer || text[closer_start - 1] == ' ')
+        && !has_only_spaces(text, lines[..=line_index], opener_end, closer_start)
+    ) {
+        if eol_after_opener {
+            span.opener.end = lines[1].start
+        } else {
+            span.opener.end += 1
+        }
+        if eol_before_closer {
+            // The blanks at the end of the line before belong to the code.
+            span.closer.start = skip_blanks(text, lines[line_index - 1].end, text.len())
+        } else {
+            span.closer.start -= 1
+        }
+    }
+    return span
+}
+
+// Whether there is nothing but spaces from `start`, in the first of `lines`, to `end`, in the last.
+fn has_only_spaces(text: String, lines: []Line, start: usize, end: usize) bool {
+    for line in lines {
+        let from: usize = math::max(start, line.start)
+        let to: usize = math::min(end, line.end)
+        if skip_byte(text, from, to, ' ') < to {
+            return false
+        }
+    }
+    return true
+}
+
+// What is next to a run of marks, in the order that emphasis compares them in.
+const NEAR_SPACE: u8 = 0
+const NEAR_PUNCT: u8 = 1
+const NEAR_OTHER: u8 = 2
+
+fn classify(code_point: u32) u8 {
+    if is_unicode_whitespace(code_point) {
+        return NEAR_SPACE
+    }
+    if is_unicode_punct(code_point) {
+        return NEAR_PUNCT
+    }
+    return NEAR_OTHER
+}
+
+fn classify_before(text: String, line: Line, off: usize) u8 {
+    if off == line.start {
+        return NEAR_SPACE
+    }
+    return classify(decode_unicode_before(text, off))
+}
+
+fn classify_after(text: String, line: Line, off: usize) u8 {
+    if off >= line.end {
+        return NEAR_SPACE
+    }
+    return classify(decode_unicode(text, off).code_point)
+}
+
+// Fills `marks` with what may be a mark. What binds tightest is resolved at once: escapes, code
+// spans, raw HTML and autolinks in `<…>`.
+fn (context: mut Context)->collect_marks(text: String, lines: []Line, table_mode: bool) {
+    let last_end: usize = lines[lines.len() - 1].end
+    context.code_spans.reached_end = false
+    var line_index: usize = 0
+    for line_index < lines.len() {
+        var line: Line = lines[line_index]
+        var off: usize = line.start
+        for off < line.end {
+            off = context.marks.chars.find(text, off, line.end)
+            if off == line.end {
+                break
+            }
+            let b: u8 = text[off]
+            match b {
+                '\\' => {
+                    if !is_escape(text, off) {
+                        off += 1
+                        continue
+                    }
+                    // A hard break can't be on the last line.
+                    if !is_newline(text[off + 1]) || line_index + 1 < lines.len() {
+                        context.marks->add_resolved(b, off, off + 2)
+                    }
+                    off += 2
+                }
+                '*', '_' => off = context.marks->add_emphasis(text, line, off)
+                '`' => {
+                    let run_end: usize = skip_byte(text, off, line.end, '`')
+                    let span: ?CodeSpan = context.code_spans->find_code_span(
+                        text,
+                        lines[line_index..],
+                        off,
+                        run_end,
+                    )
+                    if span == null {
+                        if table_mode {
+                            // So that `take_cell` doesn't take the cell for one without marks.
+                            context.marks->add_bare(DUMMY, off, run_end)
+                        }
+                        off = run_end
+                        continue
+                    }
+                    context.marks->add_pair(
+                        Mark{ char: '`', start: span.opener.start, end: span.opener.end, .. },
+                        Mark{ char: '`', start: span.closer.start, end: span.closer.end, .. },
+                    )
+                    off = span.closer.end
+                    if off > line.end {
+                        line_index += lookup_line(lines[line_index..], off)
+                        line = lines[line_index]
+                    }
+                }
+                '&' => {
+                    context.marks->add_bare(b, off, off + 1)
+                    off += 1
+                }
+                ';' => {
+                    // Only of use right after a `&`.
+                    let last: ?Mark = context.marks.list.get_last()
+                    if last != null && last.char == '&' {
+                        context.marks->add_bare(b, off, off + 1)
+                    }
+                    off += 1
+                }
+                '<' => {
+                    if context.options.html_spans {
+                        // Here and not in an analysis of its own, which would take quadratic time.
+                        let html_end: ?usize = context.html_horizons->scan_html_any(
+                            text,
+                            lines[line_index..],
+                            off,
+                            last_end,
+                        )
+                        if html_end != null {
+                            context.marks->add_pair(
+                                Mark{ char: '<', start: off, end: off, .. },
+                                Mark{ char: '>', start: html_end, end: html_end, .. },
+                            )
+                            off = html_end
+                            if off > line.end {
+                                line_index += lookup_line(lines[line_index..], off)
+                                line = lines[line_index]
+                            }
+                            continue
+                        }
+                    }
+                    let found: ?Autolink = scan_autolink(text, off, last_end)
+                    if found == null {
+                        off += 1
+                        continue
+                    }
+                    context.marks->add_pair(
+                        Mark{
+                            char: '<',
+                            start: off,
+                            end: off + 1,
+                            autolink: true,
+                            missing_mailto: found.missing_mailto,
+                            ..
+                        },
+                        Mark{ char: '>', start: found.end - 1, end: found.end, autolink: true, .. },
+                    )
+                    off = found.end
+                }
+                '[' => {
+                    context.marks.has_brackets = true
+                    context.marks.list->push(
+                        Mark{ char: b, start: off, end: off + 1, can_open: true, .. },
+                    )
+                    off += 1
+                }
+                '!' => {
+                    // It covers only the `[` until that is known to have a `]`.
+                    if off + 1 < line.end && text[off + 1] == '[' {
+                        context.marks.has_brackets = true
+                        context.marks.list->push(
+                            Mark{ char: b, start: off + 1, end: off + 2, can_open: true, .. },
+                        )
+                        off += 1
+                    }
+                    off += 1
+                }
+                ']' => {
+                    context.marks.list->push(
+                        Mark{ char: b, start: off, end: off + 1, can_close: true, .. },
+                    )
+                    off += 1
+                }
+                '@' => {
+                    if (
+                        off > line.start
+                        && is_alphanumeric(text[off - 1])
+                        && off + 3 < line.end
+                        && is_alphanumeric(text[off + 1])
+                    ) {
+                        context.marks->add_permissive_autolink(b, off, off + 1, line)
+                    }
+                    off += 1
+                }
+                ':' => {
+                    let scheme: ?usize = scheme_before(text, line, off)
+                    if scheme != null && off + 3 < line.end && has_at(text, off + 1, "//") {
+                        context.marks->add_permissive_autolink(b, scheme, off + 3, line)
+                        off += 3
+                    }
+                    off += 1
+                }
+                '.' => {
+                    if (
+                        line.start + 3 <= off
+                        && has_at(text, off - 3, "www")
+                        && classify_before(text, line, off - 3) != NEAR_OTHER
+                    ) {
+                        context.marks->add_permissive_autolink(b, off - 3, off + 1, line)
+                    }
+                    off += 1
+                }
+                '|' => {
+                    // Of any size between cells, one in a wiki link, two for a spoiler.
+                    let run_end: usize = skip_byte(text, off, line.end, b)
+                    let size: usize = run_end - off
+                    if (
+                        table_mode
+                        || (size == 1 && context.options.wiki_links)
+                        || (size == 2 && context.options.spoilers)
+                    ) {
+                        context.marks.list->push(
+                            Mark{
+                                char: b,
+                                start: off,
+                                end: run_end,
+                                can_open: true,
+                                can_close: true,
+                                ..
+                            },
+                        )
+                    }
+                    off = run_end
+                }
+                '=', '+', '^' => {
+                    let run_end: usize = skip_byte(text, off, line.end, b)
+                    let wanted: usize
+                    if b == '^' {
+                        wanted = 1
+                    } else {
+                        wanted = 2
+                    }
+                    if run_end - off == wanted {
+                        context.marks->add_tight_run(text, line, off, run_end)
+                    }
+                    off = run_end
+                }
+                '~' => {
+                    let run_end: usize = skip_byte(text, off, line.end, b)
+                    if run_end - off == 1 && context.options.subscripts {
+                        context.marks->add_tight_run(text, line, off, run_end)
+                    } else if run_end - off <= 2 && context.options.strikethrough {
+                        context.marks->add_outer_run(text, line, off, run_end)
+                    }
+                    off = run_end
+                }
+                '$' => {
+                    let run_end: usize = skip_byte(text, off, line.end, b)
+                    if run_end - off <= 2 {
+                        context.marks->add_outer_run(text, line, off, run_end)
+                    }
+                    off = run_end
+                }
+                ' ', '\t', '\x0B', '\x0C' => {
+                    let run_end: usize = skip_whitespace(text, off, line.end)
+                    if run_end - off > 1 || b != ' ' {
+                        context.marks->add_resolved(b, off, run_end)
+                    }
+                    off = run_end
+                }
+                '\0' => {
+                    context.marks->add_resolved(b, off, off + 1)
+                    off += 1
+                }
+                _ => off += 1
+            }
+        }
+        line_index += 1
+    }
+    context.marks->add_resolved(END_MARK, text.len(), text.len())
+}
+
+fn (marks: mut Marks)->add_bare(char: u8, start: usize, end: usize) {
+    marks.list->push(Mark{ char: char, start: start, end: end, .. })
+}
+
+fn (marks: mut Marks)->add_resolved(char: u8, start: usize, end: usize) {
+    marks.list->push(Mark{ char: char, start: start, end: end, resolved: true, .. })
+}
+
+fn (marks: mut Marks)->add_pair(opener: Mark, closer: Mark) {
+    marks.list->push(opener)
+    marks.list->push(closer)
+    marks->resolve_range(marks.list.len() - 2, marks.list.len() - 1)
+}
+
+// Adds the run of `*` or `_` at `start` and returns where it ends.
+fn (marks: mut Marks)->add_emphasis(text: String, line: Line, start: usize) usize {
+    let char: u8 = text[start]
+    let end: usize = skip_byte(text, start, line.end, char)
+    let before: u8 = classify_before(text, line, start)
+    let after: u8 = classify_after(text, line, end)
+    if before == NEAR_SPACE && after == NEAR_SPACE {
+        return end
+    }
+    // A `_` within a word is only text.
+    if char == '_' && before == NEAR_OTHER && after == NEAR_OTHER {
+        return end
+    }
+    marks.list->push(
+        Mark{
+            char: char,
+            start: start,
+            end: end,
+            can_open: after != NEAR_SPACE && after >= before,
+            can_close: before != NEAR_SPACE && before >= after,
+            size_mod_3: u8((end - start) % 3),
+            ..
+        },
+    )
+    // Room for splitting it, as in `**foo* bar*`.
+    for i in (start + 1)..<end {
+        marks->add_bare(DUMMY, i, i)
+    }
+    return end
+}
+
+// A run that can't open before whitespace nor close after it.
+fn (marks: mut Marks)->add_tight_run(text: String, line: Line, start: usize, end: usize) {
+    let can_open: bool = classify_after(text, line, end) != NEAR_SPACE
+    let can_close: bool = classify_before(text, line, start) != NEAR_SPACE
+    marks->add_run(text[start], start, end, can_open, can_close)
+}
+
+// A run that opens only at the start of a word and closes only at the end of one.
+fn (marks: mut Marks)->add_outer_run(text: String, line: Line, start: usize, end: usize) {
+    let can_open: bool = classify_before(text, line, start) != NEAR_OTHER
+    let can_close: bool = classify_after(text, line, end) != NEAR_OTHER
+    marks->add_run(text[start], start, end, can_open, can_close)
+}
+
+fn (marks: mut Marks)->add_run(
+    char: u8,
+    start: usize,
+    end: usize,
+    can_open: bool,
+    can_close: bool,
+) {
+    if can_open || can_close {
+        marks.list->push(
+            Mark{
+                char: char,
+                start: start,
+                end: end,
+                can_open: can_open,
+                can_close: can_close,
+                ..
+            },
+        )
+    }
+}
+
+// The dummy after the mark becomes the autolink's closer. Until then it holds the line's limits.
+fn (marks: mut Marks)->add_permissive_autolink(char: u8, start: usize, end: usize, line: Line) {
+    marks->add_bare(char, start, end)
+    marks->add_bare(DUMMY, line.start, line.end)
+}
+
+// Where the scheme that ends at the `:` at `off` starts, if it is one that needs no `<…>`.
+fn scheme_before(text: String, line: Line, off: usize) ?usize {
+    for scheme in ["http", "https", "ftp"] {
+        if line.start + scheme.len() <= off && has_at(text, off - scheme.len(), scheme) {
+            return off - scheme.len()
+        }
+    }
+    return null
+}

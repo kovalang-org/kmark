@@ -1,0 +1,325 @@
+import std::ascii
+import std::simd
+
+// Bytes and lines (md4c.c, "Helpers" and "Helper string manipulations").
+
+// A line of a block, without its line ending and what containers took of its start. `indent` is
+// for the lines of code and HTML: the spaces to write before it.
+struct Line {
+    start: usize,
+    end: usize,
+    indent: usize = 0,
+}
+
+// A range of the document or, if `merged`, of the string in which the owner of the range joins
+// texts that take several lines.
+struct TextRange {
+    start: usize,
+    end: usize,
+    merged: bool = false,
+}
+
+fn (range: TextRange).len() usize {
+    return range.end - range.start
+}
+
+// `merged` if the range is in it, else null: `range.source_in(merged) ?? text` is what it's in.
+fn (range: TextRange).source_in(merged: String) ?String in merged {
+    if range.merged {
+        return merged
+    }
+    return null
+}
+
+fn is_blank(b: u8) bool {
+    return b == ' ' || b == '\t'
+}
+
+fn is_newline(b: u8) bool {
+    return b == '\n' || b == '\r'
+}
+
+// A space, `\t`, `\v` or `\f`: a line ending is none.
+fn is_whitespace(b: u8) bool {
+    return is_blank(b) || b == '\x0B' || b == '\x0C'
+}
+
+fn is_control_or_space(b: u8) bool {
+    return b <= ' ' || b == 0x7F
+}
+
+fn is_punct(b: u8) bool {
+    match b {
+        '!'..='/', ':'..='@', '['..='`', '{'..='~' => return true
+        _ => return false
+    }
+}
+
+fn is_alphanumeric(b: u8) bool {
+    return ascii::is_letter(b) || ascii::is_digit(b)
+}
+
+fn has_at(text: String, off: usize, part: String) bool {
+    return off + part.len() <= text.len() && text[off..<(off + part.len())] == part
+}
+
+fn has_at_ignoring_case(text: String, off: usize, part: String) bool {
+    return (
+        off + part.len() <= text.len()
+        && ascii::equal_ignore_case(text[off..<(off + part.len())], part)
+    )
+}
+
+fn at_line_end(text: String, off: usize) bool {
+    return off >= text.len() || text[off] == '\n' || text[off] == '\r'
+}
+
+fn at_blank_or_line_end(text: String, off: usize) bool {
+    return at_line_end(text, off) || is_blank(text[off])
+}
+
+// Whether a backslash at `off` escapes what follows it, a line ending included.
+fn is_escape(text: String, off: usize) bool {
+    return (
+        text[off] == '\\'
+        && off + 1 < text.len()
+        && (is_punct(text[off + 1]) || is_newline(text[off + 1]))
+    )
+}
+
+// Where the run of blanks at `off` ends, `end` at the latest. `off` may lie past `end`.
+fn skip_blanks(text: String, off: usize, end: usize) usize {
+    var i: usize = off
+    for i < end && is_blank(text[i]) {
+        i += 1
+    }
+    return i
+}
+
+fn skip_whitespace(text: String, off: usize, end: usize) usize {
+    var i: usize = off
+    for i < end && is_whitespace(text[i]) {
+        i += 1
+    }
+    return i
+}
+
+// Where the run of `b` at `off` ends, `end` at the latest.
+fn skip_byte(text: String, off: usize, end: usize, b: u8) usize {
+    var i: usize = off
+    for i < end && text[i] == b {
+        i += 1
+    }
+    return i
+}
+
+// The first `byte`, a string of one, from `start` on, or `end` if there is none before it.
+fn find_byte(text: String, start: usize, end: usize, byte: String) usize {
+    return start + (text[start..<end].index_of(byte) ?? (end - start))
+}
+
+struct ByteSet {
+    members: [256]bool,
+}
+
+fn ByteSet.of(bytes: String) ByteSet {
+    var set = ByteSet{ members: [256]bool.filled(false) }
+    set->add(bytes)
+    return set
+}
+
+fn (set: mut ByteSet)->add(bytes: String) {
+    for b in bytes.bytes() {
+        set.members[usize(b)] = true
+    }
+}
+
+// The bytes that `ByteSearch` and `find_line_end` look at together.
+const BLOCK: usize = 16
+const LINE_BLOCK: usize = 32
+
+// Finds the bytes of a set a block at a time. Four ranges of bytes cover the set, and may take in
+// other bytes between its members, so `members` has the last word. A range is its first byte and the
+// distance to its last, each in every lane. They are fields, not a list, which a development build
+// would read far more slowly.
+struct ByteSearch {
+    members: [256]bool,
+    first_a: u8x16,
+    width_a: u8x16,
+    first_b: u8x16,
+    width_b: u8x16,
+    first_c: u8x16,
+    width_c: u8x16,
+    first_d: u8x16,
+    width_d: u8x16,
+}
+
+fn ByteSearch.new(set: ByteSet) ByteSearch {
+    let zero = u8x16.filled(0)
+    var search = ByteSearch{
+        members: set.members,
+        first_a: zero,
+        width_a: zero,
+        first_b: zero,
+        width_b: zero,
+        first_c: zero,
+        width_c: zero,
+        first_d: zero,
+        width_d: zero,
+    }
+    // Joins members ever further apart, until four ranges are enough.
+    var reach: usize = 1
+    for !search->cover(reach) {
+        reach += 1
+    }
+    return search
+}
+
+// Sets the ranges, each going on as long as the next member is at most `reach` further. Returns
+// false if that takes more than four.
+fn (search: mut ByteSearch)->cover(reach: usize) bool {
+    var count: usize = 0
+    var first: usize = 0
+    var last: usize = 0
+    for i, member in search.members {
+        if !member {
+            continue
+        }
+        if count == 0 || i > last + reach {
+            count += 1
+            first = i
+        }
+        last = i
+        let from = u8x16.filled(u8(first))
+        let width = u8x16.filled(u8(last - first))
+        match count {
+            1 => {
+                search.first_a = from
+                search.width_a = width
+            }
+            2 => {
+                search.first_b = from
+                search.width_b = width
+            }
+            3 => {
+                search.first_c = from
+                search.width_c = width
+            }
+            4 => {
+                search.first_d = from
+                search.width_d = width
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+// The first byte of the set from `start` on, or `end` if there is none before it.
+fn (search: ByteSearch).find(text: String, start: usize, end: usize) usize {
+    let bytes: []u8 = text.bytes()
+    var off: usize = start
+    // A block may reach past `end`, but not past the text.
+    for off < end && off + BLOCK <= text.len() {
+        let block = u8x16.load(bytes[off..<(off + BLOCK)])
+        // How far each byte is past the range nearest below it. Below a range's first byte the
+        // difference wraps around, past any width.
+        let past: u8x16 = simd::min(
+            simd::min(
+                simd::saturating_sub(block -% search.first_a, search.width_a),
+                simd::saturating_sub(block -% search.first_b, search.width_b),
+            ),
+            simd::min(
+                simd::saturating_sub(block -% search.first_c, search.width_c),
+                simd::saturating_sub(block -% search.first_d, search.width_d),
+            ),
+        )
+        let hit: ?usize = (past == u8x16.filled(0)).first()
+        if hit == null {
+            off += BLOCK
+            continue
+        }
+        off += hit
+        if off >= end {
+            return end
+        }
+        if search.members[usize(text[off])] {
+            return off
+        }
+        off += 1
+    }
+    for off < end {
+        if search.members[usize(text[off])] {
+            return off
+        }
+        off += 1
+    }
+    return end
+}
+
+// The end of the line that `off` is in.
+fn find_line_end(text: String, off: usize) usize {
+    let bytes: []u8 = text.bytes()
+    let cr = u8x32.filled('\r')
+    let lf = u8x32.filled('\n')
+    var i: usize = off
+    for i + LINE_BLOCK <= text.len() {
+        let block = u8x32.load(bytes[i..<(i + LINE_BLOCK)])
+        let hit: ?usize = ((block == lf) | (block == cr)).first()
+        if hit != null {
+            return i + hit
+        }
+        i += LINE_BLOCK
+    }
+    for !at_line_end(text, i) {
+        i += 1
+    }
+    return i
+}
+
+// The index of the line that `off` is in or, if it is between two, of the next one.
+fn lookup_line(lines: []Line, off: usize) usize {
+    return lines.binary_search(fn(line: Line) bool {
+        return line.end >= off
+    })
+}
+
+// Appends the text from `start`, in the first of `lines`, to `end` with one `separator` for each
+// line ending and what lies between its lines.
+fn merge_lines(
+    out: mut String,
+    text: String,
+    lines: []Line,
+    start: usize,
+    end: usize,
+    separator: u8,
+) {
+    var off: usize = start
+    for i, line in lines {
+        if i > 0 {
+            out->push(separator)
+            off = line.start
+        }
+        if end <= line.end {
+            if off < end {
+                out->append(text[off..<end])
+            }
+            return
+        }
+        if off < line.end {
+            out->append(text[off..<line.end])
+        }
+    }
+}
+
+fn skip_unicode_whitespace(label: String, off: usize) usize {
+    var i: usize = off
+    for i < label.len() {
+        let char: DecodedChar = decode_unicode(label, i)
+        if !is_unicode_whitespace(char.code_point) && !is_newline(label[i]) {
+            break
+        }
+        i += char.size
+    }
+    return i
+}

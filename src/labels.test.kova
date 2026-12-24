@@ -1,0 +1,108 @@
+import std::testing
+
+// A table of the labels, which are lines of `text`.
+fn LabelTable.of_lines(text: String) LabelTable {
+    var table = LabelTable{ .. }
+    var start: usize = 0
+    for line in text.lines() {
+        table->add_label(text, TextRange{ start: start, end: start + line.len(), .. })
+        start += line.len() + 1
+    }
+    table->build(text)
+    return table
+}
+
+test "labels are equal whatever their case and whitespace" {
+    let text = "Foo Bar\nstraße\nΑΓΩ\nﬃ\na\xA0b"
+    let table: LabelTable = LabelTable.of_lines(text)
+    testing::expect(table.lookup(text, "fOO bAR") == 0)
+    testing::expect(table.lookup(text, "  foo \t\u{A0} bar") == 0)
+    testing::expect(table.lookup(text, "foobar") == null)
+    testing::expect(table.lookup(text, "STRASSE") == 1)
+    testing::expect(table.lookup(text, "STRAẞE") == 1)
+    testing::expect(table.lookup(text, "αγω") == 2)
+    testing::expect(table.lookup(text, "FFI") == 3)
+    // A lone 0xA0 is no space.
+    testing::expect(table.lookup(text, "a\xA0b") == 4)
+    testing::expect(table.lookup(text, "a b") == null)
+}
+
+// As in md4c, against the specification.
+test "whitespace at the end of a looked-up label hides the definition" {
+    let table: LabelTable = LabelTable.of_lines("foo")
+    testing::expect(table.lookup("foo", "foo ") == null)
+    testing::expect(compare_labels("foo", "foo ") == 0)
+}
+
+test "labels are ordered by their folded code points" {
+    testing::expect(compare_labels("a", "B") < 0)
+    testing::expect(compare_labels("b", "A") > 0)
+    testing::expect(compare_labels("ab", "a") > 0)
+    testing::expect(compare_labels("", " ") == 0)
+}
+
+test "the first definition of a label counts" {
+    let text = "a\nb\nA\na\nb"
+    let table: LabelTable = LabelTable.of_lines(text)
+    testing::expect(table.labels.len() == 5)
+    testing::expect(table.lookup(text, "a") == 0)
+    testing::expect(table.lookup(text, "B") == 1)
+}
+
+// As in md4c. The hash counts the whitespace, so another number of labels can part the two.
+test "a label equal but for whitespace at its end is dropped from a bucket that has only the first" {
+    let text = "a\na\u{3000}"
+    let table: LabelTable = LabelTable.of_lines(text)
+    testing::expect(table.lookup(text, "a") == 0)
+    testing::expect(table.lookup(text, "a\u{3000}") == null)
+    let more = "a\na\u{3000}\nb"
+    testing::expect(LabelTable.of_lines(more).lookup(more, "a\u{3000}") == 1)
+}
+
+test "every one of many labels is found, repeated ones too" {
+    var text = ""
+    for i in 0..<3000 {
+        text->append("Label ${i % 2000}\n")
+    }
+    let table: LabelTable = LabelTable.of_lines(text)
+    for i in 0..<2000 {
+        testing::expect(table.lookup(text, "lABEL  ${i}") == i)
+    }
+    testing::expect(table.lookup(text, "label 2000") == null)
+}
+
+test "different labels with the same hash" {
+    var text = ""
+    for i in 0..<100 {
+        text->append("${i}\n")
+    }
+    var table: LabelTable = LabelTable.of_lines(text)
+    for label in mut table.labels {
+        label.hash = hash_label("77")
+    }
+    table->build(text)
+    testing::expect(table.lookup(text, "77") == 77)
+    testing::expect(table.lookup(text, "76") == null)
+}
+
+test "a merged label" {
+    var table = LabelTable{ merged: "title foo bar", .. }
+    table->add_label("[x]", TextRange{ start: 1, end: 2, .. })
+    table->add_label("[x]", TextRange{ start: 6, end: 13, merged: true })
+    table->build("[x]")
+    testing::expect(table.lookup("[x]", "FOO BAR") == 1)
+    testing::expect(table.lookup("[x]", "X") == 0)
+}
+
+test "a table can be built again, or empty" {
+    var table = LabelTable{ .. }
+    testing::expect(table.lookup("ab", "a") == null)
+    table->build("ab")
+    testing::expect(table.lookup("ab", "a") == null)
+    table->add_label("ab", TextRange{ start: 0, end: 1, .. })
+    table->build("ab")
+    table->add_label("ab", TextRange{ start: 1, end: 2, .. })
+    table->build("ab")
+    testing::expect(table.lookup("ab", "a") == 0)
+    testing::expect(table.lookup("ab", "b") == 1)
+}

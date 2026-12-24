@@ -1,0 +1,84 @@
+import std::random
+import std::testing
+
+// Holds the parser to what `Handler.text` promises.
+struct CleanCheck implements Handler {
+    // How many texts were clean, and how many weren't.
+    clean: usize = 0,
+    other: usize = 0,
+}
+
+fn (_: mut CleanCheck)->enter_block(_: Block) !Stopped {}
+
+fn (_: mut CleanCheck)->leave_block(_: Block) !Stopped {}
+
+fn (_: mut CleanCheck)->enter_span(_: Span) !Stopped {}
+
+fn (_: mut CleanCheck)->leave_span(_: Span) !Stopped {}
+
+fn (check: mut CleanCheck)->text(_: TextKind, text: String, clean: bool) !Stopped {
+    if !clean {
+        check.other += 1
+        return
+    }
+    check.clean += 1
+    // Each byte by itself, not by the search that the parser uses.
+    for b in text.bytes() {
+        testing::expect(b != '"' && b != '&' && b != '\'' && b != '<' && b != '>' && b != 0)
+    }
+}
+
+// Pieces of Markdown, between `¦`.
+const PIECES: [4]String = [
+    "\"¦'¦&¦<¦>¦\0¦\\¦`¦``¦$¦$$¦*¦**¦_¦~¦^¦==¦++¦|¦||¦[¦[[¦]¦]]¦](¦)¦![¦[^a]¦ ¦  ¦\t¦a¦\u{E9}",
+    "\n¦\n¦\r\n¦\n\n¦\n> ¦\n- ¦\n|-|-|\n¦\n[a]: <b> 'c'\n¦\n[^a]: ¦plain text longer than a block",
+    "&amp;¦<b c=\"d\ne\">¦<!--¦-->¦<x:y?a&b>",
+    "http://a.b/¦http://¦www.a.b¦a@b.c",
+]
+
+fn flip(rng: mut random::PredictableGenerator) bool {
+    return rng->next_u64() % 2 == 0
+}
+
+test "a clean text has nothing for HTML to escape" {
+    var pieces = List<String>.new()
+    for row in PIECES {
+        for piece in row.split("¦") {
+            pieces->push(piece.clone())
+        }
+    }
+    var rng = random::PredictableGenerator.new(1)
+    var clean: usize = 0
+    var other: usize = 0
+    for _ in 0..<3000 {
+        var markdown = ""
+        let count: usize = 1 + rng->below(24)
+        for _ in 0..<count {
+            markdown->append(rng->choose(pieces) ?? "")
+        }
+        let options = Options{
+            collapse_whitespace: flip(mut rng),
+            permissive_url_autolinks: flip(mut rng),
+            permissive_email_autolinks: flip(mut rng),
+            permissive_www_autolinks: flip(mut rng),
+            html_blocks: flip(mut rng),
+            html_spans: flip(mut rng),
+            tables: flip(mut rng),
+            strikethrough: flip(mut rng),
+            latex_math: flip(mut rng),
+            wiki_links: flip(mut rng),
+            spoilers: flip(mut rng),
+            superscripts: flip(mut rng),
+            subscripts: flip(mut rng),
+            footnotes: flip(mut rng),
+            highlight: flip(mut rng),
+            insert: flip(mut rng),
+            ..
+        }
+        var parser = Parser<CleanCheck>.new(options, CleanCheck{ .. })
+        testing::expect(parser->parse(markdown).error == null)
+        clean += parser.handler.clean
+        other += parser.handler.other
+    }
+    testing::expect(clean > 3000 && other > 3000)
+}

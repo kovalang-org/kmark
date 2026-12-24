@@ -1,0 +1,400 @@
+// Links and link reference definitions (md4c.c, "Link Reference Definitions" and "Recognizing
+// Links").
+
+struct References {
+    // Its `merged` holds titles too.
+    table: LabelTable = LabelTable{ .. },
+    // By the index of their label in `table`.
+    defs: List<ReferenceDef> = List<ReferenceDef>.new(),
+    // How much text references may still copy into the output, so that a short document can't
+    // make a huge one. See https://github.com/mity/md4c/issues/238.
+    max_output: usize,
+}
+
+struct ReferenceDef {
+    destination: TextRange,
+    title: TextRange,
+}
+
+// The destination is never `merged`. A merged title is in the string given to the function that
+// found the link.
+struct LinkAttributes {
+    destination: TextRange,
+    title: TextRange,
+}
+
+struct InlineLink {
+    attributes: LinkAttributes,
+    // After the `)`.
+    end: usize,
+}
+
+// A part of a link: what is inside its brackets, quotes or the like, and where it ends with them.
+struct LinkPart {
+    contents: TextRange,
+    // The lines that the contents start and end in.
+    first_line: usize = 0,
+    last_line: usize = 0,
+    end: usize,
+}
+
+fn (part: LinkPart).is_multiline() bool {
+    return part.first_line != part.last_line
+}
+
+// The label in brackets at the start of `lines`.
+fn scan_link_label(text: String, lines: []Line) ?LinkPart {
+    var off: usize = lines[0].start
+    if text[off] != '[' {
+        return null
+    }
+    off += 1
+
+    var contents: ?TextRange = null
+    var first_line: usize = 0
+    // CommonMark allows 999 characters, which also keeps many `[` from each scanning far.
+    var length: usize = 0
+    for line_index, line in lines {
+        if line_index > 0 {
+            off = line.start
+        }
+        for off < line.end {
+            let start: usize = off
+            var is_content: bool = true
+            if text[off] == '[' {
+                return null
+            }
+            if text[off] == ']' {
+                if contents == null {
+                    return null
+                }
+                return LinkPart{
+                    contents: contents,
+                    first_line: first_line,
+                    last_line: line_index,
+                    end: off + 1,
+                }
+            }
+            if is_escape(text, off) {
+                off += 2
+            } else {
+                let char: DecodedChar = decode_unicode(text, off)
+                is_content = !is_unicode_whitespace(char.code_point)
+                off += char.size
+            }
+            if is_content {
+                if contents == null {
+                    contents = TextRange{ start: start, end: off, .. }
+                    first_line = line_index
+                } else {
+                    contents.end = off
+                }
+            }
+            length += 1
+            if length > 999 {
+                return null
+            }
+        }
+        length += 1
+    }
+    return null
+}
+
+// A destination in `<` and `>`.
+fn scan_bracketed_destination(text: String, off: usize, max_end: usize) ?LinkPart {
+    if off >= max_end || text[off] != '<' {
+        return null
+    }
+    var i: usize = off + 1
+    for i < max_end {
+        let b: u8 = text[i]
+        if b == '\\' && i + 1 < max_end && is_punct(text[i + 1]) {
+            i += 2
+            continue
+        }
+        if is_newline(b) || b == '<' {
+            return null
+        }
+        if b == '>' {
+            return LinkPart{ contents: TextRange{ start: off + 1, end: i, .. }, end: i + 1, .. }
+        }
+        i += 1
+    }
+    return null
+}
+
+fn scan_bare_destination(text: String, off: usize, max_end: usize) ?LinkPart {
+    var i: usize = off
+    var parenthesis_level: usize = 0
+    for i < max_end {
+        let b: u8 = text[i]
+        // Most of a URL.
+        if b > ')' && b != '\\' && b != 0x7F {
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < max_end && is_punct(text[i + 1]) {
+            i += 2
+            continue
+        }
+        if is_control_or_space(b) {
+            break
+        }
+        if b == '(' {
+            parenthesis_level += 1
+            // Protects from slow input: https://github.com/jgm/cmark/issues/214
+            if parenthesis_level > 32 {
+                return null
+            }
+        } else if b == ')' {
+            if parenthesis_level == 0 {
+                break
+            }
+            parenthesis_level -= 1
+        }
+        i += 1
+    }
+    if parenthesis_level != 0 || i == off {
+        return null
+    }
+    return LinkPart{ contents: TextRange{ start: off, end: i, .. }, end: i, .. }
+}
+
+fn scan_link_destination(text: String, off: usize, max_end: usize) ?LinkPart {
+    if text[off] == '<' {
+        return scan_bracketed_destination(text, off, max_end)
+    }
+    return scan_bare_destination(text, off, max_end)
+}
+
+// The title after the whitespace at `off`, which is in the first of `lines`.
+fn scan_link_title(text: String, lines: []Line, off: usize) ?LinkPart {
+    var i: usize = skip_whitespace(text, off, lines[0].end)
+    let first_line: usize
+    if i < lines[0].end {
+        first_line = 0
+    } else if lines.len() > 1 {
+        first_line = 1
+        i = lines[1].start
+    } else {
+        return null
+    }
+    if i == off {
+        return null
+    }
+
+    let closer: u8
+    match text[i] {
+        '"' => closer = '"'
+        '\'' => closer = '\''
+        '(' => closer = ')'
+        _ => return null
+    }
+    i += 1
+    let start: usize = i
+    for line_index in first_line..<lines.len() {
+        // As in md4c, `i` goes through what is between two lines too: nothing there can close.
+        for i < lines[line_index].end {
+            if is_escape(text, i) {
+                i += 1
+            } else if text[i] == closer {
+                return LinkPart{
+                    contents: TextRange{ start: start, end: i, .. },
+                    first_line: first_line,
+                    last_line: line_index,
+                    end: i + 1,
+                }
+            } else if closer == ')' && text[i] == '(' {
+                return null
+            }
+            i += 1
+        }
+    }
+    return null
+}
+
+// `part.contents` or, if that takes several lines, its lines joined at the end of `merged`.
+// `lines` are those that `part` counts from.
+fn (part: LinkPart).merge_contents(
+    text: String,
+    lines: []Line,
+    separator: u8,
+    merged: mut String,
+) TextRange {
+    if !part.is_multiline() {
+        return part.contents
+    }
+    let start: usize = merged.len()
+    let contents: TextRange = part.contents
+    merge_lines(mut merged, text, lines[part.first_line..], contents.start, contents.end, separator)
+    return TextRange{ start: start, end: merged.len(), merged: true }
+}
+
+// Stores the link reference definition that `lines` start with and returns how many of them it
+// takes, or 0 if they don't start with one.
+fn (references: mut References)->take_link_reference_definition(text: String, lines: []Line) usize {
+    let label: ?LinkPart = scan_link_label(text, lines)
+    if label == null {
+        return 0
+    }
+    var line_index: usize = label.last_line
+    var off: usize = label.end
+    if off >= lines[line_index].end || text[off] != ':' {
+        return 0
+    }
+
+    // Whitespace with up to one line ending.
+    off = skip_whitespace(text, off + 1, lines[line_index].end)
+    if off >= lines[line_index].end {
+        line_index += 1
+        if line_index >= lines.len() {
+            return 0
+        }
+        off = lines[line_index].start
+    }
+
+    let destination: ?LinkPart = scan_link_destination(text, off, lines[line_index].end)
+    if destination == null {
+        return 0
+    }
+    off = destination.end
+
+    // Only a title if nothing follows it in its last line.
+    let title_lines: []Line = lines[line_index..]
+    let title: ?LinkPart = scan_link_title(text, title_lines, off)
+    let has_title: bool
+    if title == null {
+        has_title = false
+    } else {
+        // Taken even if it is no title. So md4c finds a definition without a title in
+        // `[foo]: /url "a⏎b" c`, against the specification.
+        off = title.end
+        has_title = off >= title_lines[title.last_line].end
+        if has_title {
+            line_index += title.last_line
+        }
+    }
+    if off < lines[line_index].end {
+        return 0
+    }
+
+    let label_range: TextRange = label.merge_contents(text, lines, ' ', mut references.table.merged)
+    references.table->add_label(text, label_range)
+    let title_range: TextRange
+    if title != null && has_title {
+        title_range = title.merge_contents(text, title_lines, '\n', mut references.table.merged)
+    } else {
+        title_range = TextRange{ start: off, end: off, .. }
+    }
+    references.defs->push(ReferenceDef{ destination: destination.contents, title: title_range })
+    return line_index + 1
+}
+
+// What the reference from the `[` or `![` at `start` to after the `]` at `end` refers to, or null.
+// A title of several lines is appended to `merged`.
+fn (references: mut References)->resolve_link_reference(
+    text: String,
+    lines: []Line,
+    start: usize,
+    end: usize,
+    merged: mut String,
+) ?LinkAttributes {
+    if references.max_output == 0 {
+        return null
+    }
+    var label_start: usize = start + 1
+    if text[start] == '!' {
+        label_start += 1
+    }
+    let label_end: usize = end - 1
+
+    let first_line: usize = lookup_line(lines, label_start)
+    let index: ?usize
+    if label_end > lines[first_line].end {
+        let merged_len: usize = merged.len()
+        merge_lines(mut merged, text, lines[first_line..], label_start, label_end, ' ')
+        index = references.table.lookup(text, merged[merged_len..])
+        merged->keep_first(merged_len)
+    } else {
+        index = references.table.lookup(text, text[label_start..<label_end])
+    }
+    if index == null {
+        return null
+    }
+
+    let def: ReferenceDef = references.defs[index]
+    let output: usize = (
+        references.table.labels[index].range.len() + def.title.len() + def.destination.len()
+    )
+    if output >= references.max_output {
+        references.max_output = 0
+        return null
+    }
+    references.max_output -= output
+
+    var title: TextRange = def.title
+    if title.merged {
+        title.start = merged.len()
+        merged->append(references.table.merged[def.title.start..<def.title.end])
+        title.end = merged.len()
+    }
+    return LinkAttributes{ destination: def.destination, title: title }
+}
+
+// The destination and title in the parentheses that open at `off`, or null. A title of several
+// lines is appended to `merged`.
+fn scan_inline_link_spec(text: String, lines: []Line, off: usize, merged: mut String) ?InlineLink {
+    var line_index: usize = lookup_line(lines, off)
+    var i: usize = skip_whitespace(text, off + 1, lines[line_index].end)
+    // As in md4c, blanks at the end of the line make it no link, against the specification.
+    if i >= lines[line_index].end && at_line_end(text, i) {
+        line_index += 1
+        if line_index >= lines.len() {
+            return null
+        }
+        i = lines[line_index].start
+    }
+
+    // The destination may only be left out if there is no title either.
+    if text[i] == ')' {
+        let empty = TextRange{ start: i, end: i, .. }
+        return InlineLink{
+            attributes: LinkAttributes{ destination: empty, title: empty },
+            end: i + 1,
+        }
+    }
+    let destination: ?LinkPart = scan_link_destination(text, i, lines[line_index].end)
+    if destination == null {
+        return null
+    }
+    i = destination.end
+
+    let title_lines: []Line = lines[line_index..]
+    let title: ?LinkPart = scan_link_title(text, title_lines, i)
+    if title != null {
+        i = title.end
+        line_index += title.last_line
+    }
+
+    i = skip_whitespace(text, i, lines[line_index].end)
+    if i >= lines[line_index].end {
+        line_index += 1
+        if line_index >= lines.len() {
+            return null
+        }
+        i = lines[line_index].start
+    }
+    if text[i] != ')' {
+        return null
+    }
+    let title_range: TextRange
+    if title != null {
+        title_range = title.merge_contents(text, title_lines, '\n', mut merged)
+    } else {
+        title_range = TextRange{ start: i, end: i, .. }
+    }
+    return InlineLink{
+        attributes: LinkAttributes{ destination: destination.contents, title: title_range },
+        end: i + 1,
+    }
+}

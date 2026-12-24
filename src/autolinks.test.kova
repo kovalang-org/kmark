@@ -1,0 +1,96 @@
+import std::testing
+
+test "plain links of each kind" {
+    let options = Options{
+        permissive_url_autolinks: true,
+        permissive_email_autolinks: true,
+        permissive_www_autolinks: true,
+        ..
+    }
+    testing::expect(
+        to_html(
+            "http://localhost:80/a?b#c www.a.b www.a me@x.y mailto:me@x.y xmpp:me@x.y me@x",
+            options,
+            HtmlOptions{ .. },
+        )
+        == "<p><a href=\"http://localhost:80/a?b#c\">http://localhost:80/a?b#c</a> <a href=\"http://www.a.b\">www.a.b</a> www.a <a href=\"mailto:me@x.y\">me@x.y</a> <a href=\"mailto:me@x.y\">mailto:me@x.y</a> <a href=\"xmpp:me@x.y\">xmpp:me@x.y</a> me@x</p>\n",
+    )
+    testing::expect(
+        to_html("ahttp://a.b (https://a.b) *www.a.b* _me@x.y_ ftp://a", options, HtmlOptions{ .. })
+        == "<p>ahttp://a.b (<a href=\"https://a.b\">https://a.b</a>) <em><a href=\"http://www.a.b\">www.a.b</a></em> <em><a href=\"mailto:me@x.y\">me@x.y</a></em> <a href=\"ftp://a\">ftp://a</a></p>\n",
+    )
+}
+
+test "an address with its scheme at the start of the text" {
+    let options = Options{ permissive_email_autolinks: true, .. }
+    testing::expect(
+        to_html("mailto:a@b.c", options, HtmlOptions{ .. })
+        == "<p><a href=\"mailto:a@b.c\">mailto:a@b.c</a></p>\n",
+    )
+}
+
+test "the byte after a scheme is never a mark, as in md4c" {
+    let options = Options{ permissive_url_autolinks: true, .. }
+    testing::expect(
+        to_html("http://*a.b* c*", options, HtmlOptions{ .. }) == "<p>http://*a.b* c*</p>\n",
+    )
+}
+
+test "punctuation at the end is left out" {
+    let options = Options{ permissive_url_autolinks: true, .. }
+    testing::expect(
+        to_html(
+            "http://a.b/c). http://a.b/(c) http://a.b/c&amp; http://a.b/c\\*. http://a.b/c?!",
+            options,
+            HtmlOptions{ .. },
+        )
+        == "<p><a href=\"http://a.b/c\">http://a.b/c</a>). <a href=\"http://a.b/(c)\">http://a.b/(c)</a> <a href=\"http://a.b/c\">http://a.b/c</a>&amp; <a href=\"http://a.b/c\">http://a.b/c</a>*. <a href=\"http://a.b/c\">http://a.b/c</a>?!</p>\n",
+    )
+    testing::expect(
+        to_html("http://a.b/c<d http://a.b(c http://a.b/\xC3\xA9\xA0x", options, HtmlOptions{ .. })
+        == "<p><a href=\"http://a.b/c\">http://a.b/c</a>&lt;d http://a.b(c http://a.b/\xC3\xA9\xA0x</p>\n",
+    )
+}
+
+test "a user name keeps one of two dots before it" {
+    let options = Options{ permissive_email_autolinks: true, .. }
+    testing::expect(
+        to_html("x ..a@b.co .a@b.co", options, HtmlOptions{ .. })
+        == "<p>x ..a@b.co <a href=\"mailto:.a@b.co\">.a@b.co</a></p>\n",
+    )
+}
+
+test "a link's own text is no plain autolink" {
+    let options = Options{ permissive_url_autolinks: true, .. }
+    testing::expect(
+        to_html("[http://a.b/c](d) [http://a.b/c e](d)", options, HtmlOptions{ .. })
+        == "<p><a href=\"d\">http://a.b/c</a> <a href=\"d\"><a href=\"http://a.b/c\">http://a.b/c</a> e</a></p>\n",
+    )
+}
+
+test "the scheme of an autolink has 2 to 32 bytes" {
+    testing::expect(autolink_end("<ab:>") == 5)
+    testing::expect(autolink_end("<a:b>") == null)
+    let long: String = "a".repeat(31)
+    testing::expect(autolink_end("<${long}:x>") == 35)
+    testing::expect(autolink_end("<a${long}:x>") == null)
+    testing::expect(autolink_end("<ab:c d>") == null)
+    testing::expect(autolink_end("<ab:c") == null)
+}
+
+test "an address in angle brackets" {
+    testing::expect(autolink_end("<a.!#'*+/=?^`{|}~-@b-c.d>") == 25)
+    testing::expect(autolink_end("<a@b->") == null)
+    testing::expect(autolink_end("<a@b..c>") == null)
+    let label: String = "a".repeat(63)
+    testing::expect(autolink_end("<a@${label}>") == 67)
+    testing::expect(autolink_end("<a@a${label}>") == null)
+}
+
+fn autolink_end(text: String) ?usize {
+    let found: ?Autolink = scan_autolink(text, 0, text.len())
+    if found == null {
+        return null
+    }
+    return found.end
+}

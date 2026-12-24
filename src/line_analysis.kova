@@ -1,0 +1,1084 @@
+import std
+import std::ascii
+import std::math
+
+// What a line is and which containers it is in (md4c.c, "Line Analysis").
+
+// What the analysis of a line leaves for the next ones.
+struct LineState {
+    fence_length: usize = 0,
+    // 1 to 7 as in CommonMark's list of start and end conditions, 0 outside of an HTML block.
+    html_block_type: u8 = 0,
+    last_line_loosens_list: bool = false,
+    consecutive_blank_lines: usize = 0,
+    // The range of containers that the last line was in only for being blank.
+    implicit_parents_start: usize = 0,
+    implicit_parents_end: usize = 0,
+}
+
+enum LineKind implements std::Equality {
+    Blank,
+    ThematicBreak,
+    AtxHeading,
+    SetextUnderline,
+    IndentedCode,
+    FencedCode,
+    Html,
+    Text,
+    Table,
+    TableUnderline,
+}
+
+struct LineAnalysis {
+    kind: LineKind,
+    // Of a heading.
+    level: u8 = 0,
+    // Of a table.
+    columns: usize = 0,
+    enforce_new_block: bool = false,
+    start: usize = 0,
+    end: usize = 0,
+    // The columns before `start`, past what containers take.
+    indent: usize = 0,
+}
+
+const BLANK_LINE: LineAnalysis = LineAnalysis{ kind: LineKind.Blank, .. }
+
+// `end` is where the scan ended, even without success.
+struct Scan {
+    found: bool,
+    end: usize,
+}
+
+// `off` is before the end of the text in this and the next ones.
+fn scan_thematic_break(text: String, off: usize) Scan {
+    let char: u8 = text[off]
+    if char != '-' && char != '_' && char != '*' {
+        return Scan{ found: false, end: off }
+    }
+    var count: usize = 0
+    var i: usize = off
+    for i < text.len() && (text[i] == char || is_blank(text[i])) {
+        if text[i] == char {
+            count += 1
+        }
+        i += 1
+    }
+    return Scan{ found: count >= 3 && at_line_end(text, i), end: i }
+}
+
+struct AtxHeading {
+    level: u8,
+    contents: usize,
+}
+
+fn scan_atx_heading(text: String, off: usize, permissive: bool) ?AtxHeading {
+    let after: usize = skip_byte(text, off, text.len(), '#')
+    if after - off > 6 || !(permissive || at_blank_or_line_end(text, after)) {
+        return null
+    }
+    return AtxHeading{ level: u8(after - off), contents: skip_blanks(text, after, text.len()) }
+}
+
+// The end of the setext heading underline at `off`, a `=` or `-`, or null.
+fn scan_setext_underline(text: String, off: usize) ?usize {
+    let after: usize = skip_byte(text, off, text.len(), text[off])
+    let end: usize = skip_blanks(text, after, text.len())
+    if !at_line_end(text, end) {
+        return null
+    }
+    return end
+}
+
+struct TableUnderline {
+    end: usize,
+    columns: usize,
+}
+
+fn scan_table_underline(text: String, off: usize) ?TableUnderline {
+    let size: usize = text.len()
+    var i: usize = off
+    var found_pipe = false
+    var columns: usize = 0
+    if text[i] == '|' {
+        found_pipe = true
+        i = skip_whitespace(text, i + 1, size)
+    }
+    for {
+        if i < size && text[i] == ':' {
+            i += 1
+        }
+        if i >= size || text[i] != '-' {
+            return null
+        }
+        i = skip_byte(text, i, size, '-')
+        if i < size && text[i] == ':' {
+            i += 1
+        }
+        columns += 1
+
+        // The last column's pipe may be missing.
+        i = skip_whitespace(text, i, size)
+        let delimited: bool = i < size && text[i] == '|'
+        if delimited {
+            found_pipe = true
+            i = skip_whitespace(text, i + 1, size)
+        }
+        if at_line_end(text, i) {
+            break
+        }
+        if !delimited {
+            return null
+        }
+    }
+    if !found_pipe {
+        return null
+    }
+    return TableUnderline{ end: i, columns: columns }
+}
+
+struct OpeningFence {
+    length: usize,
+    end: usize,
+}
+
+fn scan_opening_code_fence(text: String, off: usize) ?OpeningFence {
+    let char: u8 = text[off]
+    let after: usize = skip_byte(text, off, text.len(), char)
+    if after - off < 3 {
+        return null
+    }
+    var i: usize = after
+    for !at_line_end(text, i) {
+        // Else a paragraph could not start with a code span of three backticks.
+        if char == '`' && text[i] == '`' {
+            return null
+        }
+        i += 1
+    }
+    return OpeningFence{ length: after - off, end: i }
+}
+
+fn scan_closing_code_fence(text: String, off: usize, char: u8, length: usize) Scan {
+    let after: usize = skip_byte(text, off, text.len(), char)
+    if after - off < length {
+        return Scan{ found: false, end: after }
+    }
+    let end: usize = skip_blanks(text, after, text.len())
+    return Scan{ found: at_line_end(text, end), end: end }
+}
+
+// Whether raw text goes on to the closing tag of `name`: a start condition 1 of an HTML block.
+fn is_raw_text_tag(name: String) bool {
+    match name {
+        "pre", "script", "style", "textarea" => return true
+        _ => return false
+    }
+}
+
+// Whether the tag `name` starts or ends an HTML block on its own, by start condition 6.
+fn is_block_tag(name: String) bool {
+    match name {
+        "address", "article", "aside" => return true
+        "base", "basefont", "blockquote", "body" => return true
+        "caption", "center", "col", "colgroup" => return true
+        "dd", "details", "dialog", "dir", "div", "dl", "dt" => return true
+        "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset" => return true
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html" => return true
+        "iframe" => return true
+        "legend", "li", "link" => return true
+        "main", "menu", "menuitem" => return true
+        "nav", "noframes" => return true
+        "ol", "optgroup", "option" => return true
+        "p", "param" => return true
+        "search", "section", "summary" => return true
+        "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track" => return true
+        "ul" => return true
+        _ => return false
+    }
+}
+
+const MAX_TAG_LENGTH: usize = 10
+
+// The tag name of at most `MAX_TAG_LENGTH` letters and digits at `off`, in lower case; empty if
+// there is none or it is longer.
+struct TagName {
+    bytes: [MAX_TAG_LENGTH]u8,
+    length: usize,
+}
+
+fn TagName.scan(text: String, off: usize) TagName {
+    var name = TagName{ bytes: [MAX_TAG_LENGTH]u8.filled(0), length: 0 }
+    var i: usize = off
+    for i < text.len() && is_alphanumeric(text[i]) {
+        if name.length == MAX_TAG_LENGTH {
+            name.length = 0
+            return name
+        }
+        name.bytes[name.length] = text[i]
+        if text[i] <= 'Z' && text[i] >= 'A' {
+            name.bytes[name.length] += 'a' - 'A'
+        }
+        name.length += 1
+        i += 1
+    }
+    return name
+}
+
+fn (name: TagName).text() String in name {
+    return String.over(name.bytes[..<name.length])
+}
+
+// The type of the HTML block that the `<` at `off` starts, or 0.
+fn scan_html_block_start(text: String, off: usize) u8 {
+    let size: usize = text.len()
+    var i: usize = off + 1
+    var name: TagName = TagName.scan(text, i)
+    var after: usize = i + name.length
+    if is_raw_text_tag(name.text()) {
+        if at_blank_or_line_end(text, after) || text[after] == '>' {
+            return 1
+        }
+        // Not of type 7 either.
+        if has_at(text, after, "/>") {
+            return 0
+        }
+    }
+
+    if i + 3 < size && has_at(text, i, "!--") {
+        return 2
+    }
+    if has_at(text, i, "?") {
+        return 3
+    }
+    if has_at(text, i, "!") {
+        if i + 1 < size && ascii::is_letter(text[i + 1]) {
+            return 4
+        }
+        if i + 8 < size && has_at(text, i, "![CDATA[") {
+            return 5
+        }
+    }
+
+    if i + 1 >= size {
+        return 0
+    }
+    if text[i] == '/' && ascii::is_letter(text[i + 1]) {
+        i += 1
+        name = TagName.scan(text, i)
+        after = i + name.length
+    }
+    if is_block_tag(name.text()) {
+        if at_blank_or_line_end(text, after) || text[after] == '>' || has_at(text, after, "/>") {
+            return 6
+        }
+    }
+
+    // Any whole tag alone on its line.
+    if i + 1 < size {
+        let end: ?usize = scan_html_tag(text, [], off, size)
+        if end != null && at_line_end(text, skip_whitespace(text, end, size)) {
+            return 7
+        }
+    }
+    return 0
+}
+
+// Whether `part` is in the line from `off` to `line_end`. As in md4c, not if the text ends with it.
+fn scan_line_for(text: String, off: usize, line_end: usize, part: String) Scan {
+    let found: ?usize = text[off..<line_end].index_of(part)
+    if found == null || off + found + part.len() == text.len() {
+        return Scan{ found: false, end: line_end }
+    }
+    return Scan{ found: true, end: off + found + part.len() }
+}
+
+fn scan_line_for_raw_text_end(text: String, off: usize, line_end: usize) Scan {
+    var i: usize = off
+    for let found = text[i..<line_end].index_of("</") {
+        i += found + 2
+        let name: TagName = TagName.scan(text, i)
+        let after: usize = i + name.length
+        if is_raw_text_tag(name.text()) && has_at(text, after, ">") {
+            return Scan{ found: true, end: after + 1 }
+        }
+    }
+    return Scan{ found: false, end: line_end }
+}
+
+// Whether the line from `off` on ends the HTML block of `line_state.html_block_type`.
+fn (context: Context).scan_html_block_end(text: String, off: usize) Scan {
+    let html_block_type: u8 = context.line_state.html_block_type
+    if html_block_type >= 6 {
+        return Scan{ found: at_line_end(text, off), end: off }
+    }
+    let line_end: usize = find_line_end(text, off)
+    match html_block_type {
+        1 => return scan_line_for_raw_text_end(text, off, line_end)
+        2 => return scan_line_for(text, off, line_end, "-->")
+        3 => return scan_line_for(text, off, line_end, "?>")
+        4 => return scan_line_for(text, off, line_end, ">")
+        _ => return scan_line_for(text, off, line_end, "]]>")
+    }
+}
+
+// Whether `mark`, `indent` columns in, is one more item of the list `list`.
+fn (list: Container).takes_item(mark: ContainerMark, indent: usize) bool {
+    return mark.char != '>' && mark.char == list.char && indent <= list.contents_indent
+}
+
+fn (container: Container).list_kind() BlockKind {
+    if container.char == '.' || container.char == ')' {
+        return BlockKind.OrderedList{
+            start: container.start,
+            delimiter: container.char,
+            loose: false,
+        }
+    }
+    return BlockKind.UnorderedList{ marker: container.char, loose: false }
+}
+
+fn (context: mut Context)->enter_child_containers(text: String, count: usize) {
+    for i in (context.containers.len() - count)..<context.containers.len() {
+        let container: Container = context.containers[i]
+        if container.char == '>' {
+            if container.admonition == null {
+                context->push_container_block(text, BlockKind.Quote)
+            } else {
+                context->push_container_block(
+                    text,
+                    BlockKind.Admonition{ kind: container.admonition },
+                )
+            }
+            continue
+        }
+        context->end_current_block(text)
+        // With `preserve_blank_lines` this may turn out to be the blank lines before the list,
+        // which then never gets loose: so in md4c.
+        context.containers[i].list_block = context.blocks.len()
+        context->push_container_block(text, container.list_kind())
+        context->push_container_block(
+            text,
+            BlockKind.ListItem{ task_offset: container.task_offset },
+        )
+        context.containers[i].item_block_end = context.blocks.len()
+    }
+}
+
+fn (context: mut Context)->leave_child_containers(text: String, keep: usize) {
+    for context.containers.len() > keep {
+        let container: Container = context.containers[context.containers.len() - 1]
+        context->push_container_block(text, BlockKind.End)
+        if container.char != '>' {
+            // The list, after its item.
+            context->push_container_block(text, BlockKind.End)
+        }
+        context.containers->pop()
+    }
+}
+
+struct ContainerMark {
+    // The list's bullet or delimiter, or `>`.
+    char: u8,
+    // The number of an ordered item.
+    number: u32 = 0,
+    start: usize,
+    end: usize,
+}
+
+// The block quote or list item mark at `off`, before the end of the text, or null.
+fn scan_container_mark(text: String, off: usize) ?ContainerMark {
+    let char: u8 = text[off]
+    if char == '>' {
+        return ContainerMark{ char: char, start: off, end: off + 1, .. }
+    }
+    if char == '-' || char == '+' || char == '*' {
+        if !at_blank_or_line_end(text, off + 1) {
+            return null
+        }
+        return ContainerMark{ char: char, start: off, end: off + 1, .. }
+    }
+
+    // Nine digits fit in 32 bits, and in browsers' numbers.
+    let max_end: usize = math::min(off + 9, text.len())
+    var number: u32 = 0
+    var i: usize = off
+    for i < max_end && ascii::is_digit(text[i]) {
+        number = number * 10 + u32(text[i] - '0')
+        i += 1
+    }
+    if i == off || i >= text.len() || (text[i] != '.' && text[i] != ')') {
+        return null
+    }
+    if !at_blank_or_line_end(text, i + 1) {
+        return null
+    }
+    return ContainerMark{ char: text[i], number: number, start: off, end: i + 1 }
+}
+
+struct Indentation {
+    columns: usize,
+    end: usize,
+}
+
+// The columns that the blanks at `off` take if `total_indent` come before them on the line.
+fn scan_indentation(text: String, off: usize, total_indent: usize) Indentation {
+    var i: usize = off
+    var indent: usize = total_indent
+    for i < text.len() && is_blank(text[i]) {
+        indent = next_column(indent, text[i])
+        i += 1
+    }
+    return Indentation{ columns: indent - total_indent, end: i }
+}
+
+fn next_column(column: usize, b: u8) usize {
+    if b == '\t' {
+        return (column + 4) & ~usize(3)
+    }
+    return column + 1
+}
+
+// A line being analyzed: where in it the analysis is, and which containers it is in so far.
+struct LineProgress {
+    off: usize,
+    total_indent: usize = 0,
+    // The open containers it is in, those from the list whose next item it starts, 0 or 1, and
+    // those it starts.
+    parents: usize = 0,
+    brothers: usize = 0,
+    children: usize = 0,
+    // Of the item it starts in an open list.
+    brother_task_offset: usize = 0,
+}
+
+fn (progress: LineProgress).starts_container() bool {
+    return progress.brothers + progress.children > 0
+}
+
+// Moves past `mark` and the blanks after it, of which up to `code_indent` belong to the mark.
+// Returns the mark's container.
+fn (progress: mut LineProgress)->take_container_mark(
+    line: mut LineAnalysis,
+    text: String,
+    mark: ContainerMark,
+    code_indent: usize,
+) Container {
+    let width: usize = mark.end - mark.start
+    var container = Container{
+        char: mark.char,
+        start: mark.number,
+        mark_indent: line.indent,
+        contents_indent: line.indent + width,
+        ..
+    }
+    progress.total_indent += width
+    progress->take_indentation(mut line, text, mark.end)
+    if at_line_end(text, progress.off) {
+        container.contents_indent += 1
+    } else if line.indent <= code_indent {
+        container.contents_indent += line.indent
+        line.indent = 0
+    } else {
+        container.contents_indent += 1
+        line.indent -= 1
+    }
+    return container
+}
+
+// Makes the blanks at `off` the indentation of `line`, which starts after them.
+fn (progress: mut LineProgress)->take_indentation(
+    line: mut LineAnalysis,
+    text: String,
+    off: usize,
+) {
+    let indentation: Indentation = scan_indentation(text, off, progress.total_indent)
+    progress.off = indentation.end
+    progress.total_indent += indentation.columns
+    line.indent = indentation.columns
+    line.start = indentation.end
+}
+
+// Finds how many of the open containers go on in this line.
+fn (context: Context).find_parents(
+    text: String,
+    progress: mut LineProgress,
+    line: mut LineAnalysis,
+) {
+    for container in context.containers {
+        if container.char == '>' {
+            if line.indent >= context.code_indent || !has_at(text, progress.off, ">") {
+                return
+            }
+            progress.total_indent += 1
+            progress->take_indentation(mut line, text, progress.off + 1)
+            // The first space after the `>` belongs to it.
+            if line.indent > 0 {
+                line.indent -= 1
+            }
+        } else if line.indent >= container.contents_indent {
+            line.indent -= container.contents_indent
+        } else {
+            return
+        }
+        progress.parents += 1
+    }
+}
+
+// Where the lists end that a blank line goes on in without indentation: up to the next quote.
+fn (context: Context).find_implicit_parents_end(parents: usize) usize {
+    let last_start: usize = context.line_state.implicit_parents_start
+    let last_end: usize = context.line_state.implicit_parents_end
+    var end: usize = parents
+    for end < context.containers.len() && context.containers[end].char != '>' {
+        // All in this range are lists. Without this, a run of blank lines in deeply nested lists
+        // takes quadratic time.
+        if last_start < last_end && last_start <= end && end <= last_end {
+            return last_end
+        }
+        end += 1
+    }
+    return end
+}
+
+// Finds what `line`, starting at `start`, is and moves the containers to it. `pivot` is the
+// first line of the open block, or blank. Returns where the next line starts.
+fn (context: mut Context)->analyze_line(text: String, start: usize, line: mut LineAnalysis) usize {
+    let pivot_kind: LineKind = context.pivot.kind
+    if (
+        context.containers.len() == 0 && pivot_kind != LineKind.Html && pivot_kind != LineKind.Table
+    ) {
+        let end: ?usize = context->take_plain_line(text, start, mut line)
+        if end != null {
+            return line_after(text, end)
+        }
+    }
+    let prev_line_loosens_list: bool = context.line_state.last_line_loosens_list
+    var progress = LineProgress{ off: start, .. }
+    line.enforce_new_block = false
+    progress->take_indentation(mut line, text, start)
+    context.find_parents(text, mut progress, mut line)
+
+    let implicit_parents_start: usize = progress.parents
+    if at_line_end(text, progress.off) {
+        progress.parents = context.find_implicit_parents_end(progress.parents)
+    }
+    let implicit_parents_end: usize = progress.parents
+
+    line.kind = context->find_line_kind(text, mut progress, mut line)
+
+    // Keep the indentation of code and HTML as it is in the text, but for the part that belongs
+    // to a container or makes it code. Only what is left of a tab cut in two becomes spaces.
+    // An opening fence keeps its indentation for the lines after it.
+    if line.indent > 0 {
+        match line.kind {
+            LineKind.IndentedCode, LineKind.Html => {
+                line->restore_indentation(text, start, progress.total_indent)
+            }
+            LineKind.FencedCode => {
+                if !line.enforce_new_block {
+                    line->restore_indentation(text, start, progress.total_indent)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let end: usize = find_line_end(text, progress.off)
+    line.end = end
+    if line.kind == LineKind.AtxHeading {
+        line->trim_closing_sequence(text, context.options.permissive_atx_headings)
+    }
+    match line.kind {
+        LineKind.IndentedCode, LineKind.FencedCode, LineKind.Html => {}
+        _ => line->trim_blanks_end(text)
+    }
+
+    let nearest: usize = progress.parents + progress.brothers
+    if prev_line_loosens_list && line.kind != LineKind.Blank && nearest > 0 {
+        let container: Container = context.containers[nearest - 1]
+        if container.char != '>' {
+            context.blocks[container.list_block].kind->make_loose()
+        }
+    }
+    if progress.children == 0 && nearest < context.containers.len() {
+        context->leave_child_containers(text, nearest)
+    }
+    if progress.brothers > 0 {
+        context->push_container_block(text, BlockKind.End)
+        context->push_container_block(
+            text,
+            BlockKind.ListItem{ task_offset: progress.brother_task_offset },
+        )
+        let list: mut Container = mut context.containers[progress.parents]
+        list.item_block_end = context.blocks.len()
+        list.item_has_content = false
+        list.task_offset = progress.brother_task_offset
+    }
+    if progress.children > 0 {
+        context->find_admonition(text, mut line)
+        context->enter_child_containers(text, progress.children)
+    }
+    // An item can end up without blocks and still have had something: definitions.
+    if line.kind != LineKind.Blank && line.start < line.end && context.containers.len() > 0 {
+        let last: usize = context.containers.len() - 1
+        context.containers[last].item_has_content = true
+    }
+
+    context.line_state.implicit_parents_start = implicit_parents_start
+    context.line_state.implicit_parents_end = implicit_parents_end
+    return line_after(text, end)
+}
+
+// The start of the line after the one that ends at `end`.
+fn line_after(text: String, end: usize) usize {
+    if has_at(text, end, "\r\n") {
+        return end + 2
+    }
+    return math::min(end + 1, text.len())
+}
+
+// Does all of `analyze_line` for most lines of most documents: outside of containers, text, code or
+// blank by their first bytes. Returns where the line ends or, with nothing done for any other, null.
+fn (context: mut Context)->take_plain_line(
+    text: String,
+    start: usize,
+    line: mut LineAnalysis,
+) ?usize {
+    let pivot_kind: LineKind = context.pivot.kind
+    let b: u8 = text[start]
+    var end: usize = start
+    if pivot_kind == LineKind.FencedCode {
+        let fence: u8 = text[context.pivot.start]
+        // Not if it may be the closing fence, or loses the indentation that the opening one has.
+        if is_blank(b) {
+            let off: usize = skip_blanks(text, start, text.len())
+            if context.pivot.indent > 0 || off == text.len() || text[off] == fence {
+                return null
+            }
+        } else if b == fence {
+            return null
+        }
+        end = find_line_end(text, start)
+        line.* = LineAnalysis{ kind: LineKind.FencedCode, start: start, end: end, .. }
+        return end
+    }
+    if is_newline(b) {
+        if pivot_kind == LineKind.IndentedCode {
+            return null
+        }
+        line.* = LineAnalysis{ kind: LineKind.Blank, start: start, end: start, .. }
+        context.line_state.consecutive_blank_lines += 1
+    } else if ascii::is_letter(b) || b >= 0x80 {
+        end = find_line_end(text, start)
+        line.* = LineAnalysis{ kind: LineKind.Text, start: start, end: end, .. }
+        line->trim_blanks_end(text)
+        context.line_state.consecutive_blank_lines = 0
+    } else if b == '\t' && pivot_kind != LineKind.Text && context.options.indented_code_blocks {
+        let code: usize = start + 1
+        if at_line_end(text, skip_blanks(text, code, text.len())) {
+            return null
+        }
+        end = find_line_end(text, code)
+        line.* = LineAnalysis{ kind: LineKind.IndentedCode, start: code, end: end, .. }
+        context.line_state.consecutive_blank_lines = 0
+    } else {
+        return null
+    }
+    context.line_state.last_line_loosens_list = false
+    context.line_state.implicit_parents_start = 0
+    context.line_state.implicit_parents_end = 0
+    return end
+}
+
+// Goes on from `progress.off`, past the marks of containers that start here, to find what the
+// line is. Also sets those fields of `line` that its kind needs.
+fn (context: mut Context)->find_line_kind(
+    text: String,
+    progress: mut LineProgress,
+    line: mut LineAnalysis,
+) LineKind {
+    let code_indent: usize = context.code_indent
+    var pivot_kind: LineKind = context.pivot.kind
+    // Where the last failed scan for a thematic break got: none starts before that.
+    var thematic_break_horizon: usize = 0
+    for {
+        if pivot_kind == LineKind.FencedCode {
+            line.start = progress.off
+            if line.indent < code_indent {
+                let closing: Scan = scan_closing_code_fence(
+                    text,
+                    progress.off,
+                    text[context.pivot.start],
+                    context.line_state.fence_length,
+                )
+                progress.off = closing.end
+                if closing.found {
+                    context.line_state.last_line_loosens_list = false
+                    return LineKind.Blank
+                }
+            }
+            if progress.parents == context.containers.len() {
+                // The code loses as much indentation as the opening fence has.
+                line.indent -= math::min(line.indent, context.pivot.indent)
+                return LineKind.FencedCode
+            }
+        }
+
+        if pivot_kind == LineKind.Html && context.line_state.html_block_type > 0 {
+            if progress.parents < context.containers.len() {
+                context.line_state.html_block_type = 0
+            } else {
+                let html_block_type: u8 = context.line_state.html_block_type
+                let closing: Scan = context.scan_html_block_end(text, progress.off)
+                progress.off = closing.end
+                if closing.found {
+                    context.line_state.html_block_type = 0
+                    if html_block_type >= 6 {
+                        line.indent = 0
+                        return LineKind.Blank
+                    }
+                }
+                return LineKind.Html
+            }
+        }
+
+        if at_line_end(text, progress.off) {
+            if pivot_kind == LineKind.IndentedCode && progress.parents == context.containers.len() {
+                line.indent -= math::min(line.indent, code_indent)
+                context.line_state.last_line_loosens_list = false
+                return LineKind.IndentedCode
+            }
+            context.line_state.consecutive_blank_lines += 1
+            context.line_state.last_line_loosens_list = (
+                progress.parents > 0
+                && !progress.starts_container()
+                && context.containers[progress.parents - 1].char != '>'
+            )
+            return LineKind.Blank
+        }
+        if context.line_state.consecutive_blank_lines >= 2 && context.is_in_empty_item(progress) {
+            // An item can't start with two blank lines: this line is after the list. See
+            // https://github.com/mity/md4c/issues/6.
+            progress.parents -= 1
+            line.indent += context.containers[progress.parents].contents_indent
+        }
+        context.line_state.consecutive_blank_lines = 0
+        context.line_state.last_line_loosens_list = false
+
+        let char: u8 = text[progress.off]
+        if (
+            line.indent < code_indent
+            && pivot_kind == LineKind.Text
+            && (char == '=' || char == '-')
+            && progress.parents == context.containers.len()
+        ) {
+            let end: ?usize = scan_setext_underline(text, progress.off)
+            if end != null {
+                progress.off = end
+                line.level = 2
+                if char == '=' {
+                    line.level = 1
+                }
+                return LineKind.SetextUnderline
+            }
+        }
+
+        if line.indent < code_indent && progress.off >= thematic_break_horizon {
+            let scan: Scan = scan_thematic_break(text, progress.off)
+            if scan.found {
+                progress.off = scan.end
+                return LineKind.ThematicBreak
+            }
+            thematic_break_horizon = scan.end
+        }
+
+        let mark: ?ContainerMark
+        if line.indent < code_indent {
+            mark = scan_container_mark(text, progress.off)
+        } else {
+            mark = null
+        }
+        if (
+            mark != null
+            && progress.parents < context.containers.len()
+            && !progress.starts_container()
+            && context.containers[progress.parents].takes_item(mark, line.indent)
+        ) {
+            // One more item of an open list.
+            pivot_kind = LineKind.Blank
+            let container: Container = progress->take_container_mark(
+                mut line,
+                text,
+                mark,
+                code_indent,
+            )
+            let list: mut Container = mut context.containers[progress.parents]
+            list.mark_indent = container.mark_indent
+            list.contents_indent = container.contents_indent
+            progress.brothers += 1
+            continue
+        }
+
+        // Indented code can't interrupt a paragraph.
+        if line.indent >= code_indent && pivot_kind != LineKind.Text {
+            line.indent -= code_indent
+            return LineKind.IndentedCode
+        }
+
+        if mark != null {
+            let continues_text: bool = (
+                pivot_kind == LineKind.Text && progress.parents == context.containers.len()
+            )
+            if continues_text && !mark.can_interrupt_paragraph(text) {
+                progress.off = mark.end
+            } else {
+                if !progress.starts_container() {
+                    pivot_kind = LineKind.Blank
+                }
+                let container: Container = progress->take_container_mark(
+                    mut line,
+                    text,
+                    mark,
+                    code_indent,
+                )
+                if progress.children == 0 {
+                    context->leave_child_containers(text, progress.parents + progress.brothers)
+                }
+                progress.children += 1
+                context.containers->push(container)
+                continue
+            }
+        }
+
+        if pivot_kind == LineKind.Table && progress.parents == context.containers.len() {
+            return LineKind.Table
+        }
+        return context->find_leaf_kind(text, mut progress, pivot_kind, mut line)
+    }
+}
+
+// Whether the line is in an item with nothing but blank lines so far.
+fn (context: Context).is_in_empty_item(progress: LineProgress) bool {
+    if (
+        progress.parents == 0
+        || progress.parents != context.containers.len()
+        || progress.starts_container()
+        || context.has_open_block
+    ) {
+        return false
+    }
+    let container: Container = context.containers[progress.parents - 1]
+    return (
+        container.char != '>'
+        && context.blocks.len() == container.item_block_end
+        && !container.item_has_content
+    )
+}
+
+// A list can only do so with an item that isn't empty and, if ordered, has the number 1.
+fn (mark: ContainerMark).can_interrupt_paragraph(text: String) bool {
+    match mark.char {
+        '>' => return true
+        '.', ')' => return !at_line_end(text, mark.end) && mark.number == 1
+        _ => return !at_line_end(text, mark.end)
+    }
+}
+
+// The rest of `find_line_kind`, once no container can start any more.
+fn (context: mut Context)->find_leaf_kind(
+    text: String,
+    progress: mut LineProgress,
+    pivot_kind: LineKind,
+    line: mut LineAnalysis,
+) LineKind {
+    let off: usize = progress.off
+    let indented: bool = line.indent >= context.code_indent
+    // A list mark that can't interrupt the paragraph may be the last on its line.
+    if at_line_end(text, off) {
+        return progress->continue_text(pivot_kind, context.containers.len())
+    }
+    match text[off] {
+        '#' => {
+            if !indented {
+                let heading: ?AtxHeading = scan_atx_heading(
+                    text,
+                    off,
+                    context.options.permissive_atx_headings,
+                )
+                if heading != null {
+                    line.level = heading.level
+                    line.start = heading.contents
+                    progress.off = heading.contents
+                    return LineKind.AtxHeading
+                }
+            }
+        }
+        '`', '~' => {
+            if !indented {
+                let fence: ?OpeningFence = scan_opening_code_fence(text, off)
+                if fence != null {
+                    context.line_state.fence_length = fence.length
+                    progress.off = fence.end
+                    line.enforce_new_block = true
+                    return LineKind.FencedCode
+                }
+            }
+        }
+        '<' => {
+            if context.options.html_blocks && context->starts_html_block(text, off, pivot_kind) {
+                // The same line may end the block.
+                let closing: Scan = context.scan_html_block_end(text, off)
+                progress.off = closing.end
+                if closing.found {
+                    context.line_state.html_block_type = 0
+                }
+                line.enforce_new_block = true
+                return LineKind.Html
+            }
+        }
+        '|', '-', ':' => {
+            if (
+                context.options.tables
+                && pivot_kind == LineKind.Text
+                && progress.parents == context.containers.len()
+                && context.has_open_block
+                && context.blocks[context.blocks.len() - 1].line_count == 1
+            ) {
+                let underline: ?TableUnderline = scan_table_underline(text, off)
+                if underline != null {
+                    progress.off = underline.end
+                    line.columns = underline.columns
+                    return LineKind.TableUnderline
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if context.options.task_lists && progress.starts_container() {
+        context->find_task_mark(text, mut progress, mut line)
+    }
+    return progress->continue_text(pivot_kind, context.containers.len())
+}
+
+// Text, which goes on in a paragraph in all open containers, even without their marks.
+fn (progress: mut LineProgress)->continue_text(pivot_kind: LineKind, open: usize) LineKind {
+    if pivot_kind == LineKind.Text && !progress.starts_container() {
+        progress.parents = open
+    }
+    return LineKind.Text
+}
+
+fn (context: mut Context)->starts_html_block(text: String, off: usize, pivot_kind: LineKind) bool {
+    var html_block_type: u8 = scan_html_block_start(text, off)
+    // Type 7 can't interrupt a paragraph.
+    if html_block_type == 7 && pivot_kind == LineKind.Text {
+        html_block_type = 0
+    }
+    context.line_state.html_block_type = html_block_type
+    return html_block_type > 0
+}
+
+// Takes the `[x]` or `[ ]` at the start of a list item.
+fn (context: mut Context)->find_task_mark(
+    text: String,
+    progress: mut LineProgress,
+    line: mut LineAnalysis,
+) {
+    let last: usize = context.containers.len() - 1
+    if context.containers[last].char == '>' {
+        return
+    }
+    let off: usize = skip_blanks(text, progress.off, math::min(progress.off + 3, text.len()))
+    if !has_at(text, off, "[") || off + 2 >= text.len() || text[off + 2] != ']' {
+        return
+    }
+    let mark: u8 = text[off + 1]
+    if (mark != 'x' && mark != 'X' && mark != ' ') || !at_blank_or_line_end(text, off + 3) {
+        return
+    }
+    if progress.children > 0 {
+        context.containers[last].task_offset = off + 1
+    } else {
+        progress.brother_task_offset = off + 1
+    }
+    progress.off = skip_whitespace(text, off + 3, text.len())
+    line.start = progress.off
+}
+
+// Makes the quote that this line starts an admonition if the line is its tag, as `[!NOTE]`.
+fn (context: mut Context)->find_admonition(text: String, line: mut LineAnalysis) {
+    let last: usize = context.containers.len() - 1
+    if (
+        !context.options.admonitions
+        || context.containers[last].char != '>'
+        || line.kind != LineKind.Text
+    ) {
+        return
+    }
+    let tag: String = text[line.start..<line.end]
+    if !tag.starts_with("[!") || !tag.ends_with("]") {
+        return
+    }
+    for kind in ADMONITION_KINDS {
+        let name: String = kind.name()
+        if tag.len() == name.len() + 3 && has_at_ignoring_case(tag, 2, name) {
+            context.containers[last].admonition = kind
+            line.kind = LineKind.Blank
+            return
+        }
+    }
+}
+
+const ADMONITION_KINDS: [5]AdmonitionKind = [
+    AdmonitionKind.Note,
+    AdmonitionKind.Tip,
+    AdmonitionKind.Important,
+    AdmonitionKind.Warning,
+    AdmonitionKind.Caution,
+]
+
+// Moves `start` back over the blanks that the line's `indent` stands for. `line_start` is where
+// the whole line starts, `total_indent` the columns up to the old `start`.
+fn (line: mut LineAnalysis)->restore_indentation(
+    text: String,
+    line_start: usize,
+    total_indent: usize,
+) {
+    let consumed_indent: usize = total_indent - line.indent
+    var indent: usize = 0
+    var off: usize = line_start
+    for off < line.start && indent < consumed_indent {
+        indent = next_column(indent, text[off])
+        off += 1
+    }
+    line.start = off
+    line.indent = indent - consumed_indent
+}
+
+// Cuts the `#`s off the end of an ATX heading, if a blank is before them.
+fn (line: mut LineAnalysis)->trim_closing_sequence(text: String, permissive: bool) {
+    line->trim_blanks_end(text)
+    var end: usize = line.end
+    for end > line.start && text[end - 1] == '#' {
+        end -= 1
+    }
+    if end == line.start || is_blank(text[end - 1]) || permissive {
+        line.end = end
+    }
+}
+
+fn (line: mut LineAnalysis)->trim_blanks_end(text: String) {
+    for line.end > line.start && is_blank(text[line.end - 1]) {
+        line.end -= 1
+    }
+}
+
+fn (kind: mut BlockKind)->make_loose() {
+    match kind {
+        BlockKind.UnorderedList => kind.loose = true
+        BlockKind.OrderedList => kind.loose = true
+        _ => {}
+    }
+}

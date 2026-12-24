@@ -1,0 +1,139 @@
+import std::testing
+
+test "whitespace is ASCII's without line ends, and Unicode's Zs" {
+    let code_points: [_]u32 = [
+        0x09,
+        0x0B,
+        0x0C,
+        0x20,
+        0xA0,
+        0x1680,
+        0x2000,
+        0x2005,
+        0x200A,
+        0x202F,
+        0x205F,
+        0x3000,
+    ]
+    for code_point in code_points {
+        testing::expect(is_unicode_whitespace(code_point))
+    }
+    let others: [_]u32 = [0, 0x0A, 0x0D, 0x41, 0x85, 0x1FFF, 0x200B, 0x2028, 0xFEFF, 0xFFFF_FFA0]
+    for code_point in others {
+        testing::expect(!is_unicode_whitespace(code_point))
+    }
+}
+
+test "punctuation is Unicode's P and S" {
+    // `!`, `$`, `~`, `¡`, `©`, `€`, `—`, and the first, a middle and the last of a range far up.
+    let code_points: [_]u32 = [
+        0x21,
+        0x24,
+        0x7E,
+        0xA1,
+        0xA9,
+        0x20AC,
+        0x2014,
+        0x1F300,
+        0x1F600,
+        0x1F6D9,
+    ]
+    for code_point in code_points {
+        testing::expect(is_unicode_punct(code_point))
+    }
+    let others: [_]u32 = [
+        0,
+        0x20,
+        0x30,
+        0x41,
+        0x7F,
+        0xAA,
+        0xE9,
+        0x4E00,
+        0x1F6DA,
+        0x10_FFFF,
+        0xFFFF_FFA1,
+    ]
+    for code_point in others {
+        testing::expect(!is_unicode_punct(code_point))
+    }
+}
+
+fn fold(code_point: u32) List<u32> {
+    let info: FoldInfo = get_unicode_fold_info(code_point)
+    return info.code_points[..<info.count].clone()
+}
+
+test "case folding" {
+    testing::expect(fold(0x41) == [0x61])
+    testing::expect(fold(0x5A) == [0x7A])
+    testing::expect(fold(0x40) == [0x40])
+    testing::expect(fold(0x5B) == [0x5B])
+    testing::expect(fold(0xB5) == [0x3BC])  // an entry of its own
+    testing::expect(fold(0xC0) == [0xE0])  // a range, its first, a middle one and its last
+    testing::expect(fold(0xC9) == [0xE9])
+    testing::expect(fold(0xD6) == [0xF6])
+    testing::expect(fold(0xD7) == [0xD7])  // between two ranges
+    testing::expect(fold(0x100) == [0x101])  // a range where every second one folds
+    testing::expect(fold(0x101) == [0x101])
+    testing::expect(fold(0x12E) == [0x12F])
+    testing::expect(fold(0x139) == [0x13A])  // the same from an odd one
+    testing::expect(fold(0x13A) == [0x13A])
+    testing::expect(fold(0xDF) == [0x73, 0x73])
+    testing::expect(fold(0x1E9E) == [0x73, 0x73])
+    testing::expect(fold(0x1F81) == [0x1F01, 0x3B9])  // a range that folds to two
+    testing::expect(fold(0xFB03) == [0x66, 0x66, 0x69])
+    testing::expect(fold(0x1E921) == [0x1E943])
+    testing::expect(fold(0x10_FFFF) == [0x10_FFFF])
+    testing::expect(fold(0xFFFF_FFC0) == [0xFFFF_FFC0])
+}
+
+test "decoding forwards and backwards" {
+    let text = "a\u{E9}\u{20AC}\u{1F600}"
+    let expected: [4]DecodedChar = [
+        DecodedChar{ code_point: 0x61, size: 1 },
+        DecodedChar{ code_point: 0xE9, size: 2 },
+        DecodedChar{ code_point: 0x20AC, size: 3 },
+        DecodedChar{ code_point: 0x1F600, size: 4 },
+    ]
+    var off: usize = 0
+    for char in expected {
+        testing::expect(decode_unicode(text, off) == char)
+        off += char.size
+        testing::expect(decode_unicode_before(text, off) == char.code_point)
+    }
+    testing::expect(off == text.len())
+}
+
+test "a byte that belongs to no character is no code point" {
+    // A tail alone, a lead at the end of the text, leads with too few tails, and no lead at all.
+    for text in [
+        "\x80",
+        "\xA0",
+        "\xC3",
+        "\xE2\x82",
+        "\xF0\x9F\x98",
+        "\xE2\x82a",
+        "\xF0\x9F\x98a",
+        "\xFF\x80",
+    ] {
+        testing::expect(
+            decode_unicode(text, 0)
+            == DecodedChar{ code_point: 0xFFFF_FF00 | u32(text[0]), size: 1 },
+        )
+    }
+    for text in ["\x80", "a\xA0", "\xC3", "\xE2\x82", "\xF0\x9F\x98", "\xF8\x80\x80\x80\x80"] {
+        testing::expect(
+            decode_unicode_before(text, text.len()) == (0xFFFF_FF00 | u32(text[text.len() - 1])),
+        )
+    }
+}
+
+test "overlong forms, surrogates and what lies past Unicode decode" {
+    testing::expect(decode_unicode("\xC0\xA0", 0) == DecodedChar{ code_point: 0x20, size: 2 })
+    testing::expect(decode_unicode("\xED\xA0\x80", 0) == DecodedChar{ code_point: 0xD800, size: 3 })
+    testing::expect(
+        decode_unicode("\xF7\xBF\xBF\xBF", 0) == DecodedChar{ code_point: 0x1F_FFFF, size: 4 },
+    )
+    testing::expect(decode_unicode_before("\xC0\xA0", 2) == 0x20)
+}

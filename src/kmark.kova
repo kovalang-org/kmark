@@ -1,0 +1,79 @@
+// Markdown to HTML or to events, ported from MD4C.
+//
+// `to_html(markdown, COMMONMARK, HtmlOptions{ .. })` converts a text. `Parser` sends what it finds
+// to a `Handler` of yours, without building a tree.
+
+import std::mem
+
+pub const VERSION: String = "0.1.0"
+
+pub fn Parser<H>.new(options: Options, handler: own H) Parser<H> {
+    return Parser<H>{ handler: own handler, context: Context.new(options, "") }
+}
+
+// Sends the document to the handler. Fails only if the handler stops it.
+pub fn (parser: mut Parser<H>)->parse(markdown: String) !Stopped {
+    try parser.handler->enter_block(Block.Document)
+    var sending: Sending = parser->start(markdown)
+    for try parser->send_next(markdown, mut sending, usize.MAX) {}
+    try parser.handler->leave_block(Block.Document)
+}
+
+// Forgets the last document and finds the blocks of this one.
+fn (parser: mut Parser<H>)->start(markdown: String) Sending {
+    parser.context = Context.new(parser.context.options, markdown)
+    return parser.context->analyze_doc(markdown)
+}
+
+pub fn to_html(markdown: String, options: Options, html: HtmlOptions) String {
+    var renderer: HtmlRenderer = HtmlRenderer.new(html)
+    // The output is seldom much longer than the input. md2html guesses the same.
+    renderer.out->reserve(markdown.len() + markdown.len() / 8 + 64)
+    var parser = Parser<HtmlRenderer>.new(options, own renderer)
+    if parser->parse(html.document(markdown)).error != null {
+        panic("the HTML renderer never stops the parser")
+    }
+    return parser.handler.out
+}
+
+fn (html: HtmlOptions).document(markdown: String) String in markdown {
+    if html.skip_utf8_bom {
+        return markdown.trim_prefix("\u{FEFF}")
+    }
+    return markdown
+}
+
+// A part that is at least this long takes no more blocks.
+const PART_SIZE: usize = 64 * 1024
+// How many blocks a part takes before its length is looked at again.
+const PART_STEP: usize = 16
+
+// The HTML that `to_html` gives, in parts, for output that needn't be in memory as a whole:
+//
+//     for part in kmark::html_parts(markdown, options, html) {
+//         try output->write(part, io)
+//     }
+//
+// A part ends between two blocks and has about 64 KiB, or more where its last blocks are long.
+pub iterator html_parts(markdown: String, options: Options, html: HtmlOptions) String {
+    let text: String = html.document(markdown)
+    var parser = Parser<HtmlRenderer>.new(options, HtmlRenderer.new(html))
+    var sending: Sending = parser->start(text)
+    var more = true
+    for more {
+        // The heap gives out the same memory again once the loop's body is done with a part.
+        var part = ""
+        part->reserve(PART_SIZE + PART_SIZE / 8)
+        parser.handler.out = own part
+        for more && parser.handler.out.len() < PART_SIZE {
+            let sent: bool!Stopped = parser->send_next(text, mut sending, PART_STEP)
+            if sent.error != null {
+                panic("the HTML renderer never stops the parser")
+            }
+            more = sent
+        }
+        if parser.handler.out.len() > 0 {
+            yield mem::replace(mut parser.handler.out, "")
+        }
+    }
+}

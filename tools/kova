@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Use the same release locally and in CI.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+want=$(cat "$here/kova-version")
+kova=${KOVA:-kova}
+if [[ -z ${KOVA:-} && ( -e $here/.kova || -L $here/.kova ) ]]; then
+  kova=$here/.kova/bin/kova
+fi
+found=$("$kova" version 2>/dev/null) || found='not runnable'
+if [[ $found != "kova $want "* ]]; then
+  echo "tools/kova: $kova: $found; kova-version requires Kova $want" >&2
+  exit 1
+fi
+exec "$kova" "$@"

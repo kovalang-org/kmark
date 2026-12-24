@@ -1,0 +1,174 @@
+import std::testing
+
+struct FoundDefinition {
+    line_count: usize,
+    destination: String = "",
+    title: String = "",
+    label: String = "",
+}
+
+// The text of `range`, from `merged` if it is there.
+fn (range: TextRange).copy_text(text: String, merged: String) String {
+    if range.merged {
+        return merged[range.start..<range.end].clone()
+    }
+    return text[range.start..<range.end].clone()
+}
+
+fn define(text: String) FoundDefinition {
+    var references = References{ max_output: 1000, .. }
+    let lines: List<Line> = split_quoted_lines(text)
+    let line_count: usize = references->take_link_reference_definition(text, lines)
+    testing::expect(references.defs.len() == references.table.labels.len())
+    if line_count == 0 {
+        testing::expect(references.defs.len() == 0)
+        return FoundDefinition{ line_count: 0, .. }
+    }
+    let merged: String = references.table.merged
+    return FoundDefinition{
+        line_count: line_count,
+        destination: references.defs[0].destination.copy_text(text, merged),
+        title: references.defs[0].title.copy_text(text, merged),
+        label: references.table.labels[0].range.copy_text(text, merged),
+    }
+}
+
+fn expect_definition(text: String, line_count: usize, destination: String, title: String) {
+    let found: FoundDefinition = define(text)
+    testing::expect(found.line_count == line_count)
+    testing::expect(found.destination == destination)
+    testing::expect(found.title == title)
+}
+
+test "link reference definitions" {
+    expect_definition("[foo]: /url", 1, "/url", "")
+    expect_definition("[foo]:/url  \"a \\\" b\"\nmore", 1, "/url", "a \\\" b")
+    expect_definition("[foo]:\n<b c>\n'title'\nmore", 3, "b c", "title")
+    expect_definition("> [foo]: /url (a\n> b)", 2, "/url", "a\nb")
+    expect_definition("[foo]: <>", 1, "", "")
+    expect_definition("[foo]: a(b(c))\\)", 1, "a(b(c))\\)", "")
+    testing::expect(define("> [\n>  foo\n> bar ]: /url").label == "foo bar")
+}
+
+test "what is no link reference definition" {
+    for text in [
+        "[foo]",
+        "[foo] : /url",
+        "[foo]:",
+        "[ ]: /url",
+        "[a[b]: /url",
+        "[foo]: /url x",
+        "[foo]: /url \"title\" x",
+        "[foo]: <a>\"title\"",
+        "[foo]: <a<b>",
+        "[foo]: a(b",
+        "[foo]: /url (a(b)",
+    ] {
+        testing::expect(define(text).line_count == 0)
+    }
+}
+
+test "what can't be a title is left to the paragraph" {
+    expect_definition("[foo]: /url\n\"title\" x", 1, "/url", "")
+    expect_definition("[foo]: /url\n\"title", 1, "/url", "")
+    // As in md4c: the specification wants no definition here.
+    expect_definition("[foo]: /url \"title\nmore\" x", 1, "/url", "")
+}
+
+test "a label and nested parentheses have limits" {
+    testing::expect(define("[${"a".repeat(999)}]: /url").line_count == 1)
+    testing::expect(define("[${"a".repeat(1000)}]: /url").line_count == 0)
+    testing::expect(define("[a]: ${"(".repeat(32)}${")".repeat(32)}").line_count == 1)
+    testing::expect(define("[a]: ${"(".repeat(33)}${")".repeat(33)}").line_count == 0)
+}
+
+test "references" {
+    let text = "[foo bar]: /url \"a\nb\"\n![Foo\nBAR] [no]"
+    let lines: List<Line> = split_quoted_lines(text)
+    var references = References{ max_output: 1000, .. }
+    testing::expect(references->take_link_reference_definition(text, lines) == 2)
+    references.table->build(text)
+
+    var merged = "before"
+    let start: usize = text.index_of("![") ?? 0
+    let end: usize = start + "![Foo\nBAR]".len()
+    let link: ?LinkAttributes = references->resolve_link_reference(
+        text,
+        lines[2..],
+        start,
+        end,
+        mut merged,
+    )
+    testing::expect(link != null)
+    if link != null {
+        testing::expect(link.destination.copy_text(text, merged) == "/url")
+        testing::expect(link.title.copy_text(text, merged) == "a\nb")
+    }
+    testing::expect(merged == "beforea\nb")
+    testing::expect(
+        references->resolve_link_reference(text, lines[2..], end + 1, text.len(), mut merged)
+        == null,
+    )
+    testing::expect(merged == "beforea\nb")
+}
+
+test "references stop when they have made too much output" {
+    let text = "[a]: /url"
+    let lines: List<Line> = split_quoted_lines(text)
+    // Each reference counts 5.
+    var references = References{ max_output: 10, .. }
+    references->take_link_reference_definition(text, lines)
+    references.table->build(text)
+    var merged = ""
+    for expected in [true, false, false] {
+        let link: ?LinkAttributes = references->resolve_link_reference(
+            text,
+            lines,
+            0,
+            3,
+            mut merged,
+        )
+        testing::expect((link != null) == expected)
+    }
+    testing::expect(references.max_output == 0)
+}
+
+// The destination, title and rest of the text from the first `(`, or null.
+fn read_inline_link(text: String) ?String {
+    var merged = "before"
+    let off: usize = text.index_of("(") ?? 0
+    let lines: List<Line> = split_quoted_lines(text)
+    let link: ?InlineLink = scan_inline_link_spec(text, lines, off, mut merged)
+    if link == null {
+        testing::expect(merged == "before")
+        return null
+    }
+    let destination: String = link.attributes.destination.copy_text(text, merged)
+    let title: String = link.attributes.title.copy_text(text, merged)
+    return "${destination}|${title}|${text[link.end..]}"
+}
+
+test "inline links" {
+    testing::expect(read_inline_link("a](/url)b") == "/url||b")
+    testing::expect(read_inline_link("a]()") == "||")
+    testing::expect(read_inline_link("a](\n)") == "||")
+    testing::expect(read_inline_link("a](<b)c>)") == "b)c||")
+    testing::expect(read_inline_link("a](b(c)d)e)") == "b(c)d||e)")
+    testing::expect(read_inline_link("a](/url  'x' )") == "/url|x|")
+    testing::expect(read_inline_link("a](b\"t\")") == "b\"t\"||")
+    testing::expect(read_inline_link("> x\n> a](\n> <b c>\n> \"t\n> u\"\n> )") == "b c|t\nu|")
+}
+
+test "no inline links" {
+    for text in ["(", "(a", "( (", "(a b)", "(a \"t)", "(a \"t\"x)", "(<a\nb>)", "(<a>b)", "(\n"] {
+        testing::expect(read_inline_link(text) == null)
+    }
+}
+
+// As in md4c, against the specification.
+test "a space after the opening parenthesis that ends its line makes it no link" {
+    let text = "( \n/url)"
+    let lines: [_]Line = [Line{ start: 0, end: 1, .. }, Line{ start: 3, end: 8, .. }]
+    var merged = ""
+    testing::expect(scan_inline_link_spec(text, lines, 0, mut merged) == null)
+}

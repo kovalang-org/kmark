@@ -1,0 +1,287 @@
+import kmark
+import std::ptr
+
+// Sends what the parser finds to C.
+struct Events implements kmark::Handler {
+    on_event: export fn(?AnyPtr, u32, u32, KmarkDetail, String) i32,
+    ctx: ?AnyPtr,
+    decoder: kmark::HtmlRenderer,
+    // What the host's function returned last.
+    answer: i32 = 0,
+}
+
+#c(thread_bound)  // It is the host's function.
+fn (events: mut Events)->send(
+    event: u32,
+    kind: u32,
+    detail: KmarkDetail,
+    text: String,
+) !kmark::Stopped {
+    events.answer = ptr::call(events.on_event, events.ctx, event, kind, detail, text)
+    if events.answer != 0 {
+        return kmark::Stopped.ByHandler
+    }
+}
+
+pub fn (events: mut Events)->enter_block(block: kmark::Block) !kmark::Stopped {
+    try events->send(KMARK_EVENT_ENTER, block_kind(block), KmarkDetail.Block{ block: block }, "")
+}
+
+pub fn (events: mut Events)->leave_block(block: kmark::Block) !kmark::Stopped {
+    try events->send(KMARK_EVENT_LEAVE, block_kind(block), KmarkDetail.Block{ block: block }, "")
+}
+
+pub fn (events: mut Events)->enter_span(span: kmark::Span) !kmark::Stopped {
+    try events->send(KMARK_EVENT_ENTER, span_kind(span), KmarkDetail.Span{ span: span }, "")
+}
+
+pub fn (events: mut Events)->leave_span(span: kmark::Span) !kmark::Stopped {
+    try events->send(KMARK_EVENT_LEAVE, span_kind(span), KmarkDetail.Span{ span: span }, "")
+}
+
+pub fn (events: mut Events)->text(kind: kmark::TextKind, text: String, _: bool) !kmark::Stopped {
+    match kind {
+        kmark::TextKind.Normal => try events->send_text(KMARK_TEXT_NORMAL, text)
+        kmark::TextKind.Nul => try events->send_text(KMARK_TEXT_NORMAL, "\u{FFFD}")
+        kmark::TextKind.HardBreak => try events->send_text(KMARK_TEXT_HARD_BREAK, "\n")
+        kmark::TextKind.SoftBreak => try events->send_text(KMARK_TEXT_SOFT_BREAK, "\n")
+        kmark::TextKind.Entity => {
+            let decoded: String = decode(mut events.decoder, text)
+            try events->send_text(KMARK_TEXT_NORMAL, decoded)
+        }
+        kmark::TextKind.Code => try events->send_text(KMARK_TEXT_CODE, text)
+        kmark::TextKind.Html => try events->send_text(KMARK_TEXT_HTML, text)
+        kmark::TextKind.Math => try events->send_text(KMARK_TEXT_MATH, text)
+    }
+}
+
+fn (events: mut Events)->send_text(kind: u32, text: String) !kmark::Stopped {
+    if text.len() > 0 {
+        try events->send(KMARK_EVENT_TEXT, kind, KmarkDetail.None, text)
+    }
+}
+
+// The characters an entity stands for, or the entity itself if its name is unknown. The HTML
+// renderer is what knows them, and it escapes them: at most the first one.
+fn decode(decoder: mut kmark::HtmlRenderer, entity: String) String {
+    decoder.out->clear()
+    if decoder->text(kmark::TextKind.Entity, entity, false).error != null {
+        panic("the HTML renderer never stops the parser")
+    }
+    for escape in ESCAPES {
+        if decoder.out.starts_with(escape[1..]) {
+            return "${escape[0..<1]}${decoder.out[(escape.len() - 1)..]}"
+        }
+    }
+    return decoder.out.clone()
+}
+
+// A character and how the renderer writes it.
+const ESCAPES: [5]String = ["&&amp;", "<&lt;", ">&gt;", "\"&quot;", "'&#x27;"]
+
+fn block_kind(block: kmark::Block) u32 {
+    match block {
+        kmark::Block.Document => return KMARK_BLOCK_DOCUMENT
+        kmark::Block.Quote => return KMARK_BLOCK_QUOTE
+        kmark::Block.UnorderedList => return KMARK_BLOCK_UNORDERED_LIST
+        kmark::Block.OrderedList => return KMARK_BLOCK_ORDERED_LIST
+        kmark::Block.ListItem => return KMARK_BLOCK_LIST_ITEM
+        kmark::Block.ThematicBreak => return KMARK_BLOCK_THEMATIC_BREAK
+        kmark::Block.Heading => return KMARK_BLOCK_HEADING
+        kmark::Block.CodeBlock => return KMARK_BLOCK_CODE
+        kmark::Block.HtmlBlock => return KMARK_BLOCK_HTML
+        kmark::Block.Paragraph => return KMARK_BLOCK_PARAGRAPH
+        kmark::Block.Table => return KMARK_BLOCK_TABLE
+        kmark::Block.TableHead => return KMARK_BLOCK_TABLE_HEAD
+        kmark::Block.TableBody => return KMARK_BLOCK_TABLE_BODY
+        kmark::Block.TableRow => return KMARK_BLOCK_TABLE_ROW
+        kmark::Block.TableHeaderCell => return KMARK_BLOCK_TABLE_HEADER_CELL
+        kmark::Block.TableCell => return KMARK_BLOCK_TABLE_CELL
+        kmark::Block.FootnoteSection => return KMARK_BLOCK_FOOTNOTE_SECTION
+        kmark::Block.Footnote => return KMARK_BLOCK_FOOTNOTE
+        kmark::Block.Admonition => return KMARK_BLOCK_ADMONITION
+        kmark::Block.BlankLines => return KMARK_BLOCK_BLANK_LINES
+    }
+}
+
+fn span_kind(span: kmark::Span) u32 {
+    match span {
+        kmark::Span.Emphasis => return KMARK_SPAN_EMPHASIS
+        kmark::Span.Strong => return KMARK_SPAN_STRONG
+        kmark::Span.Link => return KMARK_SPAN_LINK
+        kmark::Span.Image => return KMARK_SPAN_IMAGE
+        kmark::Span.Code => return KMARK_SPAN_CODE
+        kmark::Span.Insert => return KMARK_SPAN_INSERT
+        kmark::Span.Strikethrough => return KMARK_SPAN_STRIKETHROUGH
+        kmark::Span.Math => return KMARK_SPAN_MATH
+        kmark::Span.DisplayMath => return KMARK_SPAN_DISPLAY_MATH
+        kmark::Span.WikiLink => return KMARK_SPAN_WIKI_LINK
+        kmark::Span.Underline => return KMARK_SPAN_UNDERLINE
+        kmark::Span.Spoiler => return KMARK_SPAN_SPOILER
+        kmark::Span.Superscript => return KMARK_SPAN_SUPERSCRIPT
+        kmark::Span.Subscript => return KMARK_SPAN_SUBSCRIPT
+        kmark::Span.FootnoteReference => return KMARK_SPAN_FOOTNOTE_REFERENCE
+        kmark::Span.Highlight => return KMARK_SPAN_HIGHLIGHT
+    }
+}
+
+fn (detail: KmarkDetail).number(which: u32) ?i64 {
+    match detail {
+        KmarkDetail.None => return null
+        KmarkDetail.Block => return block_number(detail.block, which)
+        KmarkDetail.Span => return span_number(detail.span, which)
+    }
+}
+
+fn block_number(block: kmark::Block, which: u32) ?i64 {
+    match block {
+        kmark::Block.UnorderedList => {
+            match which {
+                KMARK_DETAIL_TIGHT => return i64(block.tight)
+                KMARK_DETAIL_MARK => return i64(block.marker)
+                _ => return null
+            }
+        }
+        kmark::Block.OrderedList => {
+            match which {
+                KMARK_DETAIL_START => return i64(block.start)
+                KMARK_DETAIL_TIGHT => return i64(block.tight)
+                KMARK_DETAIL_MARK => return i64(block.delimiter)
+                _ => return null
+            }
+        }
+        kmark::Block.ListItem => {
+            if block.task == null {
+                return null
+            }
+            match which {
+                KMARK_DETAIL_MARK => return i64(block.task.mark)
+                KMARK_DETAIL_OFFSET => return i64(block.task.offset)
+                _ => return null
+            }
+        }
+        kmark::Block.Heading => return only(KMARK_DETAIL_LEVEL, which, i64(block.level))
+        kmark::Block.CodeBlock => {
+            if block.fence == null {
+                return null
+            }
+            return only(KMARK_DETAIL_MARK, which, i64(block.fence))
+        }
+        kmark::Block.Table => return only(KMARK_DETAIL_COLUMNS, which, i64(block.columns))
+        kmark::Block.TableHeaderCell => {
+            return only(KMARK_DETAIL_ALIGN, which, align_number(block.align))
+        }
+        kmark::Block.TableCell => return only(KMARK_DETAIL_ALIGN, which, align_number(block.align))
+        kmark::Block.Footnote => {
+            match which {
+                KMARK_DETAIL_ID => return i64(block.id)
+                KMARK_DETAIL_COUNT => return i64(block.reference_count)
+                _ => return null
+            }
+        }
+        kmark::Block.BlankLines => return only(KMARK_DETAIL_COUNT, which, i64(block.count))
+        _ => return null
+    }
+}
+
+fn span_number(span: kmark::Span, which: u32) ?i64 {
+    match span {
+        kmark::Span.Link => return only(KMARK_DETAIL_AUTOLINK, which, i64(span.autolink))
+        kmark::Span.FootnoteReference => {
+            match which {
+                KMARK_DETAIL_ID => return i64(span.id)
+                KMARK_DETAIL_COUNT => return i64(span.reference)
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn only(detail: u32, which: u32, number: i64) ?i64 {
+    if which != detail {
+        return null
+    }
+    return number
+}
+
+fn align_number(align: kmark::Align) i64 {
+    match align {
+        kmark::Align.Unspecified => return i64(KMARK_ALIGN_NONE)
+        kmark::Align.Left => return i64(KMARK_ALIGN_LEFT)
+        kmark::Align.Center => return i64(KMARK_ALIGN_CENTER)
+        kmark::Align.Right => return i64(KMARK_ALIGN_RIGHT)
+    }
+}
+
+fn (detail: KmarkDetail).text(which: u32) ?kmark::Attribute in detail {
+    match detail {
+        KmarkDetail.None => return null
+        KmarkDetail.Block => return block_text(detail.block, which)
+        KmarkDetail.Span => return span_text(detail.span, which)
+    }
+}
+
+// The name of an admonition's kind.
+fn (detail: KmarkDetail).name() String {
+    match detail {
+        KmarkDetail.Block => {
+            match detail.block {
+                kmark::Block.Admonition => return detail.block.kind.name()
+                _ => return ""
+            }
+        }
+        _ => return ""
+    }
+}
+
+fn block_text(block: kmark::Block, which: u32) ?kmark::Attribute in block {
+    match block {
+        kmark::Block.CodeBlock => {
+            match which {
+                KMARK_DETAIL_INFO => return block.info
+                KMARK_DETAIL_LANGUAGE => return block.language
+                _ => return null
+            }
+        }
+        kmark::Block.Footnote => {
+            if which == KMARK_DETAIL_LABEL {
+                return block.label
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn span_text(span: kmark::Span, which: u32) ?kmark::Attribute in span {
+    match span {
+        kmark::Span.Link => {
+            match which {
+                KMARK_DETAIL_DESTINATION => return span.destination
+                KMARK_DETAIL_TITLE => return span.title
+                _ => return null
+            }
+        }
+        kmark::Span.Image => {
+            match which {
+                KMARK_DETAIL_DESTINATION => return span.source
+                KMARK_DETAIL_TITLE => return span.title
+                _ => return null
+            }
+        }
+        kmark::Span.WikiLink => {
+            if which == KMARK_DETAIL_DESTINATION {
+                return span.target
+            }
+            return null
+        }
+        kmark::Span.FootnoteReference => {
+            if which == KMARK_DETAIL_LABEL {
+                return span.label
+            }
+            return null
+        }
+        _ => return null
+    }
+}

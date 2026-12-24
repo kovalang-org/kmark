@@ -1,0 +1,147 @@
+import std::math
+import std::mem
+
+// Tables (md4c.c, "Processing Tables").
+
+// Appends the alignment of each of the `columns` that the underline of the table's head has.
+fn analyze_table_alignment(aligns: mut List<Align>, text: String, underline: Line, columns: usize) {
+    var off: usize = underline.start
+    for _ in 0..<columns {
+        for off < underline.end && text[off] != '-' {
+            off += 1
+        }
+        let left: bool = off > underline.start && text[off - 1] == ':'
+        off = skip_byte(text, off, underline.end, '-')
+        let right: bool = off < underline.end && text[off] == ':'
+        if left && right {
+            aligns->push(Align.Center)
+        } else if left {
+            aligns->push(Align.Left)
+        } else if right {
+            aligns->push(Align.Right)
+        } else {
+            aligns->push(Align.Unspecified)
+        }
+    }
+}
+
+// Keeps the marks of the row for its cells. Not if it has a `[`: links resolve, move and disable
+// marks, and can go from one cell to another. So a cell only ever gets what `collect_marks` found.
+fn (marks: mut Marks)->keep_row() {
+    mem::swap(mut marks.row, mut marks.list)
+    if marks.has_brackets {
+        marks.row->clear()
+    }
+    marks.row_index = 0
+}
+
+// Fills `marks.list` for the cell from `start` to `end` with what the search of the whole row found
+// there, if a search of the cell could find nothing else: escapes, code spans and autolinks in
+// `<…>`. Most cells have no more, if any. Returns false for the others: what is next to a `*` or
+// `_` is another thing at the end of a cell than before a `|`.
+fn (marks: mut Marks)->take_cell(start: usize, end: usize) bool {
+    if marks.row.len() == 0 {
+        return false
+    }
+    for marks.row_index < marks.row.len() && marks.row[marks.row_index].start < start {
+        marks.row_index += 1
+    }
+    marks.list->clear()
+    for i in marks.row_index..<marks.row.len() {
+        var mark: Mark = marks.row[i]
+        if mark.start >= end {
+            break
+        }
+        if mark.char != '`' && mark.char != '\\' && !mark.autolink {
+            return false
+        }
+        mark.partner -= math::min(mark.partner, marks.row_index)
+        marks.list->push(mark)
+    }
+    marks->add_resolved(END_MARK, end, end)
+    return true
+}
+
+fn (parser: mut Parser<H>)->process_table_cell(
+    text: String,
+    header: bool,
+    align: Align,
+    start: usize,
+    end: usize,
+) !Stopped {
+    let contents_start: usize = skip_whitespace(text, start, end)
+    var contents_end: usize = end
+    for contents_end > contents_start && is_whitespace(text[contents_end - 1]) {
+        contents_end -= 1
+    }
+    let block: Block
+    if header {
+        block = Block.TableHeaderCell{ align: align }
+    } else {
+        block = Block.TableCell{ align: align }
+    }
+    try parser.handler->enter_block(block)
+    let line = Line{ start: contents_start, end: contents_end, .. }
+    if !parser.context.marks->take_cell(contents_start, contents_end) {
+        parser.context->analyze_inlines(text, [line], false)
+    }
+    try parser->process_inlines(text, [line])
+    try parser.handler->leave_block(block)
+}
+
+fn (parser: mut Parser<H>)->process_table_row(
+    text: String,
+    header: bool,
+    line: Line,
+    aligns: []Align,
+) !Stopped {
+    parser.context->analyze_inlines(text, [line], true)
+    parser.context.marks->keep_row()
+    // The first and the last cell may or may not have a pipe on their outer side.
+    var start: usize = line.start
+    var next: usize = 0
+    if parser.context.marks.cell_boundaries.get(0) == line.start {
+        start += 1
+        next = 1
+    }
+    let last: ?usize = parser.context.marks.cell_boundaries.get_last()
+    if last == null || last + 1 < line.end {
+        parser.context.marks.cell_boundaries->push(line.end)
+    }
+
+    try parser.handler->enter_block(Block.TableRow)
+    for align in aligns {
+        // The inlines of a cell leave the boundaries alone.
+        let end: ?usize = parser.context.marks.cell_boundaries.get(next)
+        if end == null {
+            // A row with too few cells gets empty ones.
+            try parser->process_table_cell(text, header, align, 0, 0)
+            continue
+        }
+        try parser->process_table_cell(text, header, align, start, end)
+        start = end + 1
+        next += 1
+    }
+    try parser.handler->leave_block(Block.TableRow)
+}
+
+fn (parser: mut Parser<H>)->process_table_block_contents(
+    text: String,
+    columns: usize,
+    lines: []Line,
+) !Stopped {
+    var aligns = List<Align>.new()
+    analyze_table_alignment(mut aligns, text, lines[1], columns)
+
+    try parser.handler->enter_block(Block.TableHead)
+    try parser->process_table_row(text, true, lines[0], aligns)
+    try parser.handler->leave_block(Block.TableHead)
+
+    if lines.len() > 2 {
+        try parser.handler->enter_block(Block.TableBody)
+        for line in lines[2..] {
+            try parser->process_table_row(text, false, line, aligns)
+        }
+        try parser.handler->leave_block(Block.TableBody)
+    }
+}

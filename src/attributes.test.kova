@@ -1,0 +1,52 @@
+import std::testing
+
+// The pieces, normal ones joined as they are, entities in `()` and a NUL as `0`.
+fn (attribute: Attribute).read_pieces() String {
+    var out = ""
+    for piece in attribute.pieces() {
+        match piece.kind {
+            TextKind.Normal => out->append(piece.text)
+            TextKind.Entity => out->append("(${piece.text})")
+            TextKind.Nul => out->append("0")
+            _ => out->append("?")
+        }
+    }
+    return out
+}
+
+test "text without anything special is one piece" {
+    var count: usize = 0
+    for piece in (Attribute{ raw: "/url?a=b", .. }).pieces() {
+        testing::expect(piece.text == "/url?a=b")
+        count += 1
+    }
+    testing::expect(count == 1)
+    testing::expect((Attribute{ raw: "", .. }).is_empty())
+    for _ in (Attribute{ raw: "", .. }).pieces() {
+        testing::expect(false)
+    }
+}
+
+test "escapes, entities and NULs" {
+    testing::expect(Attribute{ raw: "a\\*b\\\\\\c", .. }.read_pieces() == "a*b\\\\c")
+    testing::expect(Attribute{ raw: "\\", .. }.read_pieces() == "\\")
+    testing::expect(Attribute{ raw: "a\\\nb", .. }.read_pieces() == "a\nb")
+    testing::expect(Attribute{ raw: "&amp;&#1;& &x;", .. }.read_pieces() == "(&amp;)(&#1;)& &x;")
+    testing::expect(Attribute{ raw: "\\&amp;", .. }.read_pieces() == "&amp;")
+    testing::expect(Attribute{ raw: "a\0\\\0\0b", .. }.read_pieces() == "a0\\00b")
+}
+
+test "a literal backslash escapes nothing" {
+    let attribute = Attribute{ raw: "\\*\\&amp;", literal_backslashes: true }
+    testing::expect(attribute.read_pieces() == "\\*\\(&amp;)")
+}
+
+test "a prefix is looked for in the text without its escapes" {
+    testing::expect((Attribute{ raw: "language-c", .. }).starts_with("language-"))
+    testing::expect((Attribute{ raw: "language\\-c", .. }).starts_with("language-"))
+    testing::expect((Attribute{ raw: "language\\-", .. }).starts_with("language-"))
+    testing::expect(!(Attribute{ raw: "language", .. }).starts_with("language-"))
+    testing::expect(!(Attribute{ raw: "lang\\-uage-", .. }).starts_with("language-"))
+    testing::expect((Attribute{ raw: "&amp;x", .. }).starts_with("&am"))
+    testing::expect((Attribute{ raw: "", .. }).starts_with(""))
+}

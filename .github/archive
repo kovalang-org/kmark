@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# A flat directory: PKG_CONFIG_PATH points straight at the unpacked archive.
+set -euo pipefail
+out=kova-out/release
+dir=$RUNNER_TEMP/$NAME
+mkdir "$dir" dist
+ext=so
+if [[ $(uname) == Darwin ]]; then ext=dylib; fi
+cp LICENSE NOTICES "$out/$PACKAGE.h" "$out/lib$PACKAGE.a" "$out/lib$PACKAGE.$ext" "$dir/"
+if [[ -f install.sh ]]; then cp "$out/$PACKAGE" "$dir/"; fi
+cat > "$dir/$PACKAGE.pc" <<PC
+prefix=\${pcfiledir}
+
+Name: $PACKAGE
+Description: $PACKAGE C library
+Version: $VERSION
+Cflags: -I\${prefix}
+Libs: -L\${prefix} -Wl,-rpath,\${prefix} -l$PACKAGE
+Libs.private: -lm -pthread
+PC
+COPYFILE_DISABLE=1 tar czf "dist/$NAME.tar.gz" -C "$RUNNER_TEMP" "$NAME"

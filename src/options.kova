@@ -1,0 +1,63 @@
+// What the parser recognises beyond CommonMark, or not (md4c's `MD_FLAG_…`).
+pub struct Options {
+    // Turns each run of whitespace in normal text into one space.
+    pub collapse_whitespace: bool = false,
+    // `#heading` without a space.
+    pub permissive_atx_headings: bool = false,
+    // Links from plain `https://…`, `me@example.com` and `www.…`.
+    pub permissive_url_autolinks: bool = false,
+    pub permissive_email_autolinks: bool = false,
+    pub permissive_www_autolinks: bool = false,
+    pub indented_code_blocks: bool = true,
+    pub html_blocks: bool = true,
+    pub html_spans: bool = true,
+    pub tables: bool = false,
+    pub strikethrough: bool = false,
+    pub task_lists: bool = false,
+    // `$…$` and `$$…$$`.
+    pub latex_math: bool = false,
+    // `[[target]]` and `[[target|label]]`.
+    pub wiki_links: bool = false,
+    // Makes `_…_` an underline and no emphasis.
+    pub underline: bool = false,
+    // Makes every line break in a paragraph a hard one.
+    pub hard_soft_breaks: bool = false,
+    // `||…||`.
+    pub spoilers: bool = false,
+    // `^…^`.
+    pub superscripts: bool = false,
+    // `~…~`.
+    pub subscripts: bool = false,
+    // `> [!NOTE]`.
+    pub admonitions: bool = false,
+    // `[^label]`.
+    pub footnotes: bool = false,
+    // `==…==`.
+    pub highlight: bool = false,
+    pub preserve_blank_lines: bool = false,
+    // `++…++`.
+    pub insert: bool = false,
+}
+
+pub const COMMONMARK: Options = Options{ .. }
+
+// As near to GitHub's Markdown as the extensions get.
+pub const GITHUB: Options = Options{
+    permissive_url_autolinks: true,
+    permissive_email_autolinks: true,
+    permissive_www_autolinks: true,
+    tables: true,
+    strikethrough: true,
+    task_lists: true,
+    admonitions: true,
+    footnotes: true,
+    ..
+}
+
+fn (options: Options).permissive_autolinks() bool {
+    return (
+        options.permissive_url_autolinks
+        || options.permissive_email_autolinks
+        || options.permissive_www_autolinks
+    )
+}

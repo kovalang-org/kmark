@@ -1,0 +1,131 @@
+import kmark
+import std
+import std::fs
+import std::testing
+
+fn write_file(path: String, text: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try file->write(text, io)
+}
+
+fn read_file(path: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(path, io)
+    return try file->read_all(1000, io)
+}
+
+test "standard input to standard output" (sim: testing::World) {
+    sim.set_stdin("*a* <b> &amp;")
+    testing::expect(try main(["kmark"], sim.io()) == 0)
+    testing::expect(sim.stdout() == "<p><em>a</em> <b> &amp;</p>\n")
+}
+
+test "a byte order mark is left out" (sim: testing::World) {
+    sim.set_stdin("\u{FEFF}a\u{FEFF}")
+    testing::expect(try main(["kmark"], sim.io()) == 0)
+    testing::expect(sim.stdout() == "<p>a\u{FEFF}</p>\n")
+}
+
+test "a file to a file" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try write_file("/tmp/a.md", "a ~~b~~", io)
+    try write_file("/tmp/a.html", "something longer than what replaces it", io)
+    testing::expect(try main(["kmark", "--gfm", "/tmp/a.md", "--output=/tmp/a.html"], io) == 0)
+    testing::expect(sim.stdout() == "")
+    testing::expect(try read_file("/tmp/a.html", io) == "<p>a <del>b</del></p>\n")
+}
+
+test "a full document" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(try main(["kmark", "-f"], io) == 0)
+    testing::expect(sim.stdout() == """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <title></title>
+        <meta name="generator" content="kmark">
+        <meta charset="UTF-8">
+        </head>
+        <body>
+        </body>
+        </html>
+
+        """)
+}
+
+test "a full XHTML document with a title and a style sheet" {
+    let settings: Settings = try parse_args([
+        "kmark",
+        "-fx",
+        "--html-title=A & b",
+        "--html-css=c.css",
+    ])
+    testing::expect(settings.full_html && settings.html.xhtml)
+    testing::expect(settings.html_header() == """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head>
+        <title>A & b</title>
+        <meta name="generator" content="kmark" />
+        <meta charset="UTF-8" />
+        <link rel="stylesheet" href="c.css" />
+        </head>
+        <body>
+
+        """)
+}
+
+test "options add up, whatever their order" {
+    let settings: Settings = try parse_args([
+        "kmark",
+        "--fwiki-links",
+        "--gfm",
+        "--commonmark",
+        "--fno-html",
+    ])
+    testing::expect(settings.options.wiki_links && settings.options.tables)
+    testing::expect(!settings.options.html_blocks && !settings.options.html_spans)
+    testing::expect(settings.input == "-" && settings.output == "-")
+}
+
+test "each option of the usage is known" {
+    var count: usize = 0
+    for word in USAGE.words() {
+        if word.starts_with("--") {
+            let settings: Settings = try parse_args(["kmark", word.trim_suffix(",")])
+            testing::expect(settings.input == "-")
+            count += 1
+        }
+    }
+    testing::expect(count > 35)
+}
+
+test "help and version" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    testing::expect(try main(["kmark", "--help"], io) == 0)
+    testing::expect(sim.stdout() == USAGE)
+    testing::expect(try main(["kmark", "-v", "--whatever-follows"], io) == 0)
+    testing::expect(sim.stdout().ends_with("${kmark::VERSION}\n"))
+}
+
+test "what it refuses" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for line in ["--smart", "--ftables=x", "a b", "-o", "/tmp/none.md"] {
+        var all = List<String>.new()
+        for word in "kmark ${line}".words() {
+            all->push(word.clone())
+        }
+        testing::expect(try main(all, io) == 1)
+        testing::expect(sim.stdout() == "")
+    }
+    testing::expect(sim.stderr().contains("cannot read /tmp/none.md"))
+}
+
+test "a full document of several parts" (sim: testing::World) {
+    let paragraphs: String = "a\n\n".repeat(30_000)
+    sim.set_stdin(paragraphs)
+    testing::expect(try main(["kmark", "-f"], sim.io()) == 0)
+    let header: String = (try parse_args(["kmark", "-f"])).html_header()
+    let body: String = "<p>a</p>\n".repeat(30_000)
+    testing::expect(sim.stdout() == "${header}${body}</body>\n</html>\n")
+}

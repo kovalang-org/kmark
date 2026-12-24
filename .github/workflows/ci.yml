@@ -1,0 +1,33 @@
+name: ci
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash .github/setup-kova
+      - run: |
+          tools/kova check
+          git diff --exit-code
+      - run: tools/kova test
+      - run: tools/kova test --release
+      - run: c/test/run  # builds dev and release, including the command
+      - name: Project tests
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          source .github/project
+          project_tests

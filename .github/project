@@ -1,0 +1,13 @@
+# Project-specific checks, sourced by CI and the archive test.
+project_tests() {
+  tools/fetch-md4c.sh
+  tools/conformance
+}
+
+example_output() {
+  printf '<h1>Hello</h1>\n<p>Some <em>text</em>, <del>old</del> new.</p>\n'
+}
+
+check_command() {
+  echo '# Hello' | "$1" | grep -Fx '<h1>Hello</h1>'
+}

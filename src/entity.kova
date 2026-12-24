@@ -1,0 +1,61 @@
+import std::ascii
+
+// The named entities (md4c's entity.c).
+
+// The code points that the entity `name`, without its `&` and `;`, stands for. The second is 0 for
+// most. Null if there is no such entity.
+fn entity_lookup(name: String) ?[2]u32 {
+    // Named once: each mention of the table costs time to compile.
+    let map: String = ENTITY_MAP
+    var low: usize = 0
+    var high: usize = map.len()
+    // Both are always where a line starts.
+    for low < high {
+        var start: usize = low + (high - low) / 2
+        for start > low && map[start - 1] != '\n' {
+            start -= 1
+        }
+        var end: usize = start
+        for map[end] != ' ' {
+            end += 1
+        }
+        let candidate: String = map[start..<end]
+        if name == candidate {
+            return parse_code_points(map[(end + 1)..])
+        }
+        if name < candidate {
+            high = start
+        } else {
+            for map[end] != '\n' {
+                end += 1
+            }
+            low = end + 1
+        }
+    }
+    return null
+}
+
+// The one or two hex numbers up to the end of the line.
+fn parse_code_points(line: String) [2]u32 {
+    var code_points: [2]u32 = [0, 0]
+    var i: usize = 0
+    for b in line.bytes() {
+        if b == '\n' {
+            break
+        }
+        if b == ' ' {
+            i += 1
+        } else {
+            code_points[i] = code_points[i] * 16 + hex_val(b)
+        }
+    }
+    return code_points
+}
+
+// The value of the hex digit `b`. A byte that is none gives some number up to 265.
+fn hex_val(b: u8) u32 {
+    if ascii::is_digit(b) {
+        return u32(b - '0')
+    }
+    return u32((b | 0x20) -% 'a') + 10
+}

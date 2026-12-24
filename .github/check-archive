@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source .github/project
+tar xzf "dist/$NAME.tar.gz" -C "$RUNNER_TEMP"
+export PKG_CONFIG_PATH=$RUNNER_TEMP/$NAME
+d=$PKG_CONFIG_PATH
+ext=so
+if [[ $(uname) == Darwin ]]; then ext=dylib; fi
+[[ -s $d/lib$PACKAGE.a && -s $d/lib$PACKAGE.$ext && -s $d/$PACKAGE.pc ]]
+[[ -s $d/LICENSE && -s $d/NOTICES && -s $d/$PACKAGE.h ]]
+cmp LICENSE "$d/LICENSE"
+cmp NOTICES "$d/NOTICES"
+[[ $(pkg-config --modversion "$PACKAGE") == "$VERSION" ]]
+
+# Compile the first C example exactly as a user would, outside the unpacked tree.
+awk '/^```c$/ {copy=1; next} /^```$/ && copy {exit} copy' c/README.md > main.c
+example_output > expected
+cc -std=c11 -I"$d" main.c "$d/lib$PACKAGE.a" -lm -pthread -o static
+# shellcheck disable=SC2046 # pkg-config emits compiler arguments
+cc -std=c11 main.c $(pkg-config --cflags --libs "$PACKAGE") -o shared
+./static | diff expected -
+./shared | diff expected -
+if [[ -f install.sh ]]; then
+  check_command "$d/$PACKAGE"
+else
+  [[ ! -e $d/$PACKAGE ]]
+fi
+
+if [[ $(uname) == Linux ]]; then
+  if [[ -f install.sh ]]; then file "$d/$PACKAGE" | grep 'statically linked'; fi
+  # Inspect what ships, not the example linked against the runner's own libc.
+  need=$(readelf -Ws "$d/lib$PACKAGE.so" "$d/lib$PACKAGE.a" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
+  echo "Highest glibc requirement: $need"
+  [[ $(printf '%s\n' "$need" GLIBC_2.34 | sort -V | tail -1) == GLIBC_2.34 ]]
+else
+  # Check the library itself, not the example built with the runner's default deployment target.
+  otool -l "$d/lib$PACKAGE.dylib" | awk '$1 == "minos" { print; ok = ($2 == "15.0") } END { exit !ok }'
+fi

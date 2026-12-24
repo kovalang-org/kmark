@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Write the data tables in src/ from md4c's own (needs tools/fetch-md4c.sh).
+
+src/entity_table.kova holds ENTITY_MAP of md4c's src/entity.c, src/unicode_table.kova the maps of its src/md4c.c.
+With --check nothing is written: exit status 1 if a file isn't what md4c's data gives.
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MD4C_DIR = ROOT / "upstream/md4c"
+
+MAPS = [  # C name, Kova name, comment
+    ("WHITESPACE_MAP", "WHITESPACE_MAP", "Unicode's general category Zs."),
+    ("PUNCT_MAP", "PUNCT_MAP", "Unicode's general categories P and S."),
+    *((f"FOLD_MAP_{n}{data}", f"FOLD_MAP_{n}{data}", comment) for n in (1, 2, 3) for data, comment in (
+        ("", f"The code points that fold to {n}."),
+        ("_DATA", f"The {n} for each entry of `FOLD_MAP_{n}`." if n > 1 else "The one for each entry of `FOLD_MAP_1`."))),
+]
+
+
+def entity_table(source):
+    # md4c sorts by the name with its `;`, which puts `sup1` before `sup`.
+    rows = sorted(re.findall(r'^    \{ "&(\w+);", \{ (\d+), (\d+) \} \},?$', source, re.M))
+    if len(rows) != source.count('{ "&'):
+        sys.exit("make-tables: src/entity.c isn't laid out as expected")
+    lines = [" ".join([name, *(f"{int(n):x}" for n in (first, second) if n != "0")]) for name, first, second in rows]
+    return f'''// Written by tools/make-tables from md4c's src/entity.c.
+
+// The {len(rows)} named entities in byte order, one on a line: the name, then its one or two code points in hex.
+const ENTITY_MAP: String = """
+    {(chr(10) + "    ").join(lines)}
+
+    """
+'''
+
+
+def unicode_table(source):
+    out = ["""// Written by tools/make-tables from the maps in md4c's src/md4c.c.
+
+// Each map is in order. An entry is one code point, or two are a range: the first with
+// `RANGE_FIRST` set, the last with `RANGE_LAST`.
+const RANGE_FIRST: u32 = 0x4000_0000
+const RANGE_LAST: u32 = 0x8000_0000
+const CODE_POINT_BITS: u32 = 0x00FF_FFFF
+"""]
+    for c_name, name, comment in MAPS:
+        found = re.findall(r"static const unsigned " + c_name + r"\[\] = \{(.*?)\};", source, re.S)
+        if len(found) != 1:
+            sys.exit(f"make-tables: {c_name} isn't in src/md4c.c as expected")
+        numbers = []
+        for first, last, single, plain in re.findall(
+                r"R\((\w+),(\w+)\)|S\((\w+)\)|(0x\w+)", found[0]):
+            if first:
+                numbers += [int(first, 16) | 0x40000000, int(last, 16) | 0x80000000]
+            else:
+                numbers.append(int(single or plain, 16))
+        body = "\n".join(f"    0x{n:04X}," for n in numbers)
+        out.append(f"// {comment}\nconst {name}: [{len(numbers)}]u32 = [\n{body}\n]\n")
+    return "\n".join(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="compare the files instead of writing them")
+    args = parser.parse_args()
+    if not (MD4C_DIR / "src/md4c.c").exists():
+        print("make-tables: upstream/md4c is missing; run tools/fetch-md4c.sh", file=sys.stderr)
+        sys.exit(2)
+    stale = False
+    for name, make, source in (("entity_table", entity_table, "entity.c"), ("unicode_table", unicode_table, "md4c.c")):
+        path = ROOT / f"src/{name}.kova"
+        text = make((MD4C_DIR / "src" / source).read_text())
+        if not args.check:
+            path.write_text(text)
+        elif not path.exists() or path.read_text() != text:
+            print(f"make-tables: src/{name}.kova isn't what md4c's {source} gives", file=sys.stderr)
+            stale = True
+    sys.exit(1 if stale else 0)
+
+
+if __name__ == "__main__":
+    main()

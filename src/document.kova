@@ -1,0 +1,152 @@
+import std::mem
+
+// The document as a whole (md4c.c, from `md_process_line` to `md_process_doc`).
+
+// Adds an analyzed line to the open block or to a new one, and sets the pivot for the next line.
+fn (context: mut Context)->process_line(text: String, line: LineAnalysis) {
+    if line.kind == LineKind.Blank {
+        context->end_current_block(text)
+        // Not a closing fence or an admonition's tag, which only act as blank lines.
+        if context.options.preserve_blank_lines && line.start >= line.end {
+            context.blank_lines += 1
+        }
+        context.pivot = BLANK_LINE
+        return
+    }
+    context->flush_blank_lines()
+    if line.enforce_new_block {
+        context->end_current_block(text)
+    }
+
+    match line.kind {
+        LineKind.ThematicBreak, LineKind.AtxHeading => {
+            context->end_current_block(text)
+            context->start_new_block(line)
+            context->add_line_into_current_block(line)
+            context->end_current_block(text)
+            context.pivot = BLANK_LINE
+            return
+        }
+        LineKind.SetextUnderline => {
+            context->set_current_block_kind(BlockKind.Heading{ level: line.level, setext: true })
+            context->add_line_into_current_block(line)
+            context->end_current_block(text)
+            context.pivot = BLANK_LINE
+            if context.has_open_block {
+                // There were only definitions above, so the underline starts a paragraph.
+                context.pivot = line
+                context.pivot.kind = LineKind.Text
+            }
+            return
+        }
+        LineKind.TableUnderline => {
+            context->set_current_block_kind(BlockKind.Table{ columns: u16.wrap(line.columns) })
+            context->add_line_into_current_block(line)
+            context.pivot.kind = LineKind.Table
+            return
+        }
+        _ => {}
+    }
+
+    if line.kind != context.pivot.kind {
+        context->end_current_block(text)
+    }
+    if !context.has_open_block {
+        context->start_new_block(line)
+        context.pivot = line
+    }
+    context->add_line_into_current_block(line)
+}
+
+fn (context: mut Context)->set_current_block_kind(kind: BlockKind) {
+    let last: usize = context.blocks.len() - 1
+    context.blocks[last].kind = kind
+}
+
+fn (parser: mut Parser<H>)->process_footnote_def(
+    text: String,
+    def: FootnoteDef,
+    lines: []Line,
+) !Stopped {
+    let label = Attribute{ raw: text[def.label.start..<def.label.end], .. }
+    let references: usize = def.reference_count
+    try parser.handler->enter_block(
+        Block.Footnote{ id: def.id, reference_count: references, label: label },
+    )
+    try parser->process_normal_block_contents(text, lines)
+    try parser.handler->leave_block(
+        Block.Footnote{ id: def.id, reference_count: references, label: label },
+    )
+}
+
+// Where the parser is in sending a document whose blocks are all known. Whoever holds it can pause
+// between two blocks.
+struct Sending {
+    blocks: List<BlockRecord>,
+    lines: List<Line>,
+    footnote_lines: List<Line>,
+    // The containers entered and not yet left.
+    open: List<BlockKind> = List<BlockKind>.new(),
+    next_block: usize = 0,
+    next_footnote: usize = 0,
+}
+
+// Finds the document's blocks and its definitions.
+fn (context: mut Context)->analyze_doc(text: String) Sending {
+    // More than most texts need, so that the lists don't grow, which copies them into fresh memory:
+    // an item of a list is three blocks and one line. What stays unused of so large an allocation
+    // costs no memory.
+    context.blocks->reserve(text.len() / 4)
+    context.lines->reserve(text.len() / 16)
+    context.pivot = BLANK_LINE
+    var line: LineAnalysis = BLANK_LINE
+    var off: usize = 0
+    for off < text.len() {
+        off = context->analyze_line(text, off, mut line)
+        context->process_line(text, line)
+    }
+    context->end_current_block(text)
+
+    context.references.table->build(text)
+    context.footnotes.table->build(text)
+
+    context->leave_child_containers(text, 0)
+    context->flush_blank_lines()
+    return Sending{
+        blocks: mem::replace(mut context.blocks, List<BlockRecord>.new()),
+        lines: mem::replace(mut context.lines, List<Line>.new()),
+        footnote_lines: mem::replace(mut context.footnotes.lines, List<Line>.new()),
+        ..
+    }
+}
+
+// Sends up to `count` more blocks, or the next footnote. Returns false if nothing was left.
+fn (parser: mut Parser<H>)->send_next(
+    text: String,
+    sending: mut Sending,
+    count: usize,
+) bool!Stopped {
+    if sending.next_block < sending.blocks.len() {
+        try parser->process_blocks(text, mut sending, count)
+        return true
+    }
+    let i: usize = sending.next_footnote
+    if i == parser.context.footnotes.order.len() {
+        return false
+    }
+    sending.next_footnote += 1
+    if i == 0 {
+        try parser.handler->enter_block(Block.FootnoteSection)
+    }
+    let def: FootnoteDef = parser.context.footnotes.defs[parser.context.footnotes.order[i]]
+    try parser->process_footnote_def(
+        text,
+        def,
+        sending.footnote_lines[def.first_line..<(def.first_line + def.line_count)],
+    )
+    // A footnote may be the first to refer to another, which makes `order` longer.
+    if i + 1 == parser.context.footnotes.order.len() {
+        try parser.handler->leave_block(Block.FootnoteSection)
+    }
+    return true
+}

@@ -1,0 +1,268 @@
+import kmark
+import std
+import std::flags
+import std::fs
+import std::stderr
+import std::stdout
+
+const USAGE: String = """
+    Usage: kmark [OPTION]... [FILE]
+    Convert input FILE (or standard input) in Markdown format to HTML.
+
+    General options:
+      -o, --output=FILE    Output file (default is standard output)
+      -f, --full-html      Generate full HTML document, including header
+      -x, --xhtml          Generate XHTML instead of HTML
+      -h, --help           Display this help and exit
+      -v, --version        Display version and exit
+
+    Markdown dialect options:
+    (note these are equivalent to some combinations of the flags below)
+          --commonmark     CommonMark (this is default)
+          --gfm            Github Flavored Markdown
+          --github         Same as --gfm
+
+    Markdown extension options:
+          --fadmonitions   Enable admonitions
+          --fcollapse-whitespace
+                           Collapse non-trivial whitespace
+          --ffootnotes     Enable footnote references ([^label])
+          --fhard-soft-breaks
+                           Force all soft breaks to act as hard breaks
+          --fhighlight     Enable highlight spans (==text==)
+          --finsert        Enable insert spans (++text++)
+          --flatex-math    Enable LaTeX style mathematics spans
+          --fpermissive-atx-headers
+                           Allow ATX headers without delimiting space
+          --fpermissive-email-autolinks
+                           Allow e-mail autolinks without '<', '>' and 'mailto:'
+          --fpermissive-url-autolinks
+                           Allow URL autolinks without '<', '>'
+          --fpermissive-www-autolinks
+                           Allow WWW autolinks without any scheme (e.g. 'www.example.com')
+          --fpermissive-autolinks
+                           Same as --fpermissive-email-autolinks --fpermissive-url-autolinks
+                           --fpermissive-www-autolinks
+          --fpreserve-blank-lines
+                           Render extra blank lines between blocks as <br>
+          --fspoilers      Enable spoiler spans (||hidden text||)
+          --fstrikethrough Enable strike-through spans (~~text~~)
+          --fsubscripts    Enable subscript spans (~text~)
+          --fsuperscripts  Enable superscript spans (^text^)
+          --ftables        Enable tables
+          --ftasklists     Enable task lists
+          --funderline     Enable underline spans
+          --fwiki-links    Enable wiki links
+
+    Markdown suppression options:
+          --fno-html-blocks
+                           Disable raw HTML blocks
+          --fno-html-spans
+                           Disable raw HTML spans
+          --fno-html       Same as --fno-html-blocks --fno-html-spans
+          --fno-indented-code
+                           Disable indented code blocks
+
+    HTML generator options:
+          --fverbatim-entities
+                           Do not translate entities
+          --html-title=TITLE Sets the title of the document
+          --html-css=URL   In full HTML or XHTML mode add a css link
+
+    """
+
+struct Settings {
+    options: kmark::Options = kmark::COMMONMARK,
+    html: kmark::HtmlOptions = kmark::HtmlOptions{ skip_utf8_bom: true, .. },
+    full_html: bool = false,
+    title: String = "",
+    css: ?String = null,
+    // `-` is standard input, or output.
+    input: String = "-",
+    output: String = "-",
+    help: bool = false,
+    version: bool = false,
+}
+
+fn parse_args(args: []String) Settings!flags::FlagError {
+    var parser = flags::Parser.with_program(args)
+    var settings = Settings{ .. }
+    var has_input = false
+    for let arg = try parser->next() {
+        match arg {
+            flags::Argument.Positional => {
+                if has_input {
+                    return flags::FlagError.UnexpectedArgument{ value: own arg.value }
+                }
+                settings.input = own arg.value
+                has_input = true
+            }
+            flags::Argument.Flag => {
+                match arg.name {
+                    "-o", "--output" => settings.output = try parser->value()
+                    "-f", "--full-html" => settings.full_html = true
+                    "-x", "--xhtml" => settings.html.xhtml = true
+                    "-h", "--help" => {
+                        settings.help = true
+                        return settings
+                    }
+                    "-v", "--version" => {
+                        settings.version = true
+                        return settings
+                    }
+                    "--html-title" => settings.title = try parser->value()
+                    "--html-css" => settings.css = try parser->value()
+                    "--fverbatim-entities" => settings.html.verbatim_entities = true
+                    _ => {
+                        if !set_option(mut settings.options, arg.name) {
+                            return flags::FlagError.UnknownFlag{ flag: own arg.name }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return settings
+}
+
+// Returns false if there is no such option.
+fn set_option(options: mut kmark::Options, name: String) bool {
+    match name {
+        // CommonMark is what the other options start from, and raw HTML is always kept.
+        "--commonmark", "--unsafe" => {}
+        "--gfm", "--github" => {
+            options.permissive_url_autolinks = true
+            options.permissive_email_autolinks = true
+            options.permissive_www_autolinks = true
+            options.tables = true
+            options.strikethrough = true
+            options.task_lists = true
+            options.admonitions = true
+            options.footnotes = true
+        }
+        "--fadmonitions" => options.admonitions = true
+        "--fcollapse-whitespace" => options.collapse_whitespace = true
+        "--ffootnotes" => options.footnotes = true
+        "--fhard-soft-breaks" => options.hard_soft_breaks = true
+        "--fhighlight" => options.highlight = true
+        "--finsert" => options.insert = true
+        "--flatex-math" => options.latex_math = true
+        "--fpermissive-atx-headers" => options.permissive_atx_headings = true
+        "--fpermissive-autolinks" => {
+            options.permissive_url_autolinks = true
+            options.permissive_email_autolinks = true
+            options.permissive_www_autolinks = true
+        }
+        "--fpermissive-email-autolinks" => options.permissive_email_autolinks = true
+        "--fpermissive-url-autolinks" => options.permissive_url_autolinks = true
+        "--fpermissive-www-autolinks" => options.permissive_www_autolinks = true
+        "--fpreserve-blank-lines" => options.preserve_blank_lines = true
+        "--fspoilers" => options.spoilers = true
+        "--fstrikethrough" => options.strikethrough = true
+        "--fsubscripts" => options.subscripts = true
+        "--fsuperscripts" => options.superscripts = true
+        "--ftables" => options.tables = true
+        "--ftasklists" => options.task_lists = true
+        "--funderline" => options.underline = true
+        "--fwiki-links" => options.wiki_links = true
+        "--fno-html-blocks" => options.html_blocks = false
+        "--fno-html-spans" => options.html_spans = false
+        "--fno-html" => {
+            options.html_blocks = false
+            options.html_spans = false
+        }
+        "--fno-indented-code" => options.indented_code_blocks = false
+        _ => return false
+    }
+    return true
+}
+
+// What goes before the document with `--full-html`. The title and the URL are written as given.
+fn (settings: Settings).html_header() String {
+    var out = ""
+    var tag_end = ">"
+    if settings.html.xhtml {
+        tag_end = " />"
+        out->append("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+            <html xmlns="http://www.w3.org/1999/xhtml">
+
+            """)
+    } else {
+        out->append("<!DOCTYPE html>\n<html>\n")
+    }
+    out->append("<head>\n<title>${settings.title}</title>\n")
+    out->append("<meta name=\"generator\" content=\"kmark\"${tag_end}\n")
+    out->append("<meta charset=\"UTF-8\"${tag_end}\n")
+    if settings.css != null {
+        out->append("<link rel=\"stylesheet\" href=\"${settings.css}\"${tag_end}\n")
+    }
+    out->append("</head>\n<body>\n")
+    return out
+}
+
+fn read_input(path: String, io: std::Io) String!std::IoError {
+    if path == "-" {
+        var input: fs::FileReader = fs::FileReader.stdin(io)
+        return try input->read_all(usize.MAX, io)
+    }
+    var file: fs::FileReader = try fs::FileReader.open(path, io)
+    return try file->read_all(usize.MAX, io)
+}
+
+fn open_output(path: String, io: std::Io) fs::FileWriter!std::IoError {
+    if path == "-" {
+        return fs::FileWriter.stdout(io)
+    }
+    return try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    let settings: Settings!flags::FlagError = parse_args(args)
+    if settings.error != null {
+        stderr::print("kmark: ${settings.error}\nUse --help for more info.\n", io)
+        return 1
+    }
+    if settings.help {
+        try stdout::print(USAGE, io)
+        return 0
+    }
+    if settings.version {
+        try stdout::print("${kmark::VERSION}\n", io)
+        return 0
+    }
+
+    let markdown: String!std::IoError = read_input(settings.input, io)
+    if markdown.error != null {
+        stderr::print("kmark: cannot read ${settings.input}: ${markdown.error}\n", io)
+        return 1
+    }
+    var output: fs::FileWriter!std::IoError = open_output(settings.output, io)
+    if output.error != null {
+        stderr::print("kmark: cannot open ${settings.output}: ${output.error}\n", io)
+        return 1
+    }
+    let written: !std::IoError = settings.write_html(markdown, mut output, io)
+    if written.error != null {
+        stderr::print("kmark: cannot write ${settings.output}: ${written.error}\n", io)
+        return 1
+    }
+    return 0
+}
+
+fn (settings: Settings).write_html(
+    markdown: String,
+    output: mut fs::FileWriter,
+    io: std::Io,
+) !std::IoError {
+    if settings.full_html {
+        try output->write(settings.html_header(), io)
+    }
+    for part in kmark::html_parts(markdown, settings.options, settings.html) {
+        try output->write(part, io)
+    }
+    if settings.full_html {
+        try output->write("</body>\n</html>\n", io)
+    }
+}

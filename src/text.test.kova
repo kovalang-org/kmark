@@ -1,0 +1,106 @@
+import std::testing
+
+test "a run of blanks or of one byte ends at the limit" {
+    testing::expect(skip_blanks(" \t x", 0, 4) == 3)
+    testing::expect(skip_blanks("    ", 1, 3) == 3)
+    testing::expect(skip_blanks("  ", 2, 1) == 2)
+    testing::expect(skip_whitespace(" \x0B\x0C\n", 0, 4) == 3)
+    testing::expect(skip_byte("aab", 0, 3, 'a') == 2)
+}
+
+test "a byte past the end of the text is no match" {
+    testing::expect(has_at("a-->", 1, "-->"))
+    testing::expect(!has_at("a--", 1, "-->"))
+    testing::expect(!has_at("a", 3, "b"))
+    testing::expect(has_at_ignoring_case("<ScRipt", 1, "script"))
+}
+
+// Bytes between two members, which the ranges take in, and the bytes around them.
+const NOT_IN_SET: String = "(),;=?@Za~\x01\x1F\x7F\x80\xFE"
+
+test "the first byte of a set, wherever it is" {
+    let search = ByteSearch.new(ByteSet.of("&'*<>[`\0\xFF"))
+    for others in ["z", NOT_IN_SET] {
+        for size in 0..=50 {
+            for at in 0..<size {
+                for member in "&'*<>[`\0\xFF".bytes() {
+                    var bytes = List<u8>.new()
+                    for i in 0..<size {
+                        bytes->push(others[i % others.len()])
+                    }
+                    bytes[at] = member
+                    let text: String = String.over(bytes)
+                    testing::expect(search.find(text, 0, size) == at)
+                    testing::expect(search.find(text, at, size) == at)
+                    testing::expect(search.find(text, at + 1, size) == size)
+                    testing::expect(search.find(text, 0, at) == at)
+                    testing::expect(search.find(text, 0, at / 2) == at / 2)
+                }
+            }
+        }
+    }
+}
+
+// Sets of every density, so that the ranges are right for any set of marks an extension may bring.
+test "every set finds its members and nothing else" {
+    var state: u32 = 1
+    for round in 0..<256 {
+        var set = ByteSet.of("")
+        for member in mut set.members {
+            state = state *% 1664525 +% 1013904223
+            member.* = usize(state >> 24) < round
+        }
+        let search = ByteSearch.new(set)
+        for b in 0..<256 {
+            let bytes = List<u8>.filled(20, u8(b))
+            let text: String = String.over(bytes)
+            let found: bool = search.find(text, 0, text.len()) == 0
+            testing::expect(found == set.members[b])
+        }
+    }
+}
+
+test "a line ends at the first line ending, wherever it is" {
+    for size in 0..=70 {
+        for at in 0..<size {
+            for ending in "\r\n".bytes() {
+                var bytes = List<u8>.filled(size, '\x0B')
+                bytes[at] = ending
+                let text: String = String.over(bytes)
+                testing::expect(find_line_end(text, 0) == at)
+                testing::expect(find_line_end(text, at) == at)
+                testing::expect(find_line_end(text, at + 1) == size)
+            }
+        }
+    }
+}
+
+// Lines `ab`, `cd` and `ef` of a quote.
+const QUOTE: String = "> ab\n> cd\n> ef"
+const QUOTE_LINES: [3]Line = [
+    Line{ start: 2, end: 4, .. },
+    Line{ start: 7, end: 9, .. },
+    Line{ start: 12, end: 14, .. },
+]
+
+test "an offset between two lines belongs to the next" {
+    testing::expect(lookup_line(QUOTE_LINES, 2) == 0)
+    testing::expect(lookup_line(QUOTE_LINES, 4) == 0)
+    testing::expect(lookup_line(QUOTE_LINES, 5) == 1)
+    testing::expect(lookup_line(QUOTE_LINES, 14) == 2)
+}
+
+test "merged lines leave out what is between them" {
+    var out = ""
+    merge_lines(mut out, QUOTE, QUOTE_LINES, 3, 13, ' ')
+    testing::expect(out == "b cd e")
+    out->clear()
+    merge_lines(mut out, QUOTE, QUOTE_LINES[1..], 7, 9, ' ')
+    testing::expect(out == "cd")
+}
+
+test "whitespace in a label" {
+    testing::expect(skip_unicode_whitespace(" \t\u{A0}\n\u{3000}x", 0) == 8)
+    // A lone 0xA0 is no no-break space.
+    testing::expect(skip_unicode_whitespace(" \xA0", 0) == 1)
+}

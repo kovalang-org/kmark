@@ -1,0 +1,83 @@
+// Strings beside the text, such as link destinations (md4c.c, "Attribute Management").
+
+// Text that can hold entities and backslash escapes. `for piece in attribute.pieces()` reads it
+// with the escapes undone; `raw` is as it was written.
+pub struct Attribute {
+    pub raw: String,
+    // Whether a backslash only stands for itself, as in an autolink.
+    pub literal_backslashes: bool = false,
+}
+
+// `kind` is `Normal`, `Entity` or `Nul`. Normal text may come in several pieces.
+pub struct Piece {
+    pub kind: TextKind,
+    pub text: String,
+}
+
+pub fn (attribute: Attribute).is_empty() bool {
+    return attribute.raw.len() == 0
+}
+
+// Whether the text starts with `prefix` once the escapes are undone.
+pub fn (attribute: Attribute).starts_with(prefix: String) bool {
+    var matched: usize = 0
+    for piece in attribute.pieces() {
+        let left: String = prefix[matched..]
+        if piece.text.len() >= left.len() {
+            return piece.text.starts_with(left)
+        }
+        if !left.starts_with(piece.text) {
+            return false
+        }
+        matched += piece.text.len()
+    }
+    return matched == prefix.len()
+}
+
+pub iterator (attribute: Attribute).pieces() Piece in attribute {
+    let raw: String = attribute.raw
+    // Where the normal text not yet yielded starts.
+    var start: usize = 0
+    var off: usize = 0
+    for off < raw.len() {
+        let b: u8 = raw[off]
+        if b != '&' && b != '\\' && b != 0 {
+            off += 1
+            continue
+        }
+        var kind: TextKind = TextKind.Normal
+        var end: usize = off + 1
+        if b == 0 {
+            kind = TextKind.Nul
+        } else if b == '&' {
+            let entity_end: ?usize = scan_entity(raw, off, raw.len())
+            if entity_end != null {
+                kind = TextKind.Entity
+                end = entity_end
+            }
+        }
+        let escapes: bool = b == '\\' && !attribute.literal_backslashes && is_escape(raw, off)
+        if kind == TextKind.Normal && !escapes {
+            off = end
+            continue
+        }
+        if start < off {
+            let normal = Piece{ kind: TextKind.Normal, text: raw[start..<off] }
+            yield normal
+        }
+        if escapes {
+            // The escaped byte starts the next piece, whatever it is.
+            start = end
+            off = end + 1
+        } else {
+            let special = Piece{ kind: kind, text: raw[off..<end] }
+            yield special
+            start = end
+            off = end
+        }
+    }
+    if start < raw.len() {
+        let normal = Piece{ kind: TextKind.Normal, text: raw[start..] }
+        yield normal
+    }
+}

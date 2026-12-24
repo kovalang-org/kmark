@@ -1,0 +1,98 @@
+import std::testing
+
+test "the underline sets the alignments" {
+    var aligns = List<Align>.new()
+    let text = "|:-|--:| :---: |-"
+    analyze_table_alignment(mut aligns, text, Line{ start: 0, end: text.len(), .. }, 4)
+    testing::expect(aligns.len() == 4)
+    testing::expect(aligns[0] == Align.Left)
+    testing::expect(aligns[1] == Align.Right)
+    testing::expect(aligns[2] == Align.Center)
+    testing::expect(aligns[3] == Align.Unspecified)
+}
+
+fn table_html(markdown: String) String {
+    return to_html(markdown, Options{ tables: true, .. }, HtmlOptions{ .. })
+}
+
+test "outer pipes may be missing, and rows get as many cells as the head" {
+    let html: String = table_html("a|b\n-|-\n|1|2|\n3\n4|5|6\n|\n||7")
+    let rows = "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n"
+    testing::expect(html.starts_with(rows))
+    testing::expect(html[rows.len()..] == """
+        <tr>
+        <td>1</td>
+        <td>2</td>
+        </tr>
+        <tr>
+        <td>3</td>
+        <td></td>
+        </tr>
+        <tr>
+        <td>4</td>
+        <td>5</td>
+        </tr>
+        <tr>
+        <td></td>
+        <td></td>
+        </tr>
+        <tr>
+        <td></td>
+        <td>7</td>
+        </tr>
+        </tbody>
+        </table>
+
+        """)
+}
+
+test "a pipe in code or behind a backslash ends no cell" {
+    testing::expect(
+        table_html("`a|b`|c\\|\n-|-").contains("<th><code>a|b</code></th>\n<th>c|</th>"),
+    )
+}
+
+test "a bracket open at the end of a row is forgotten in its cells" {
+    testing::expect(table_html("]a|b [\n-|-").contains("<th>]a</th>\n<th>b [</th>"))
+}
+
+test "a large table of mostly missing cells stays a paragraph" {
+    let columns: usize = 200
+    let head: String = "|${"a|".repeat(columns)}\n|${"-|".repeat(columns)}\n"
+    testing::expect(table_html("${head}${"b\n".repeat(10)}").starts_with("<table>"))
+    testing::expect(table_html("${head}${"b\n".repeat(1000)}").starts_with("<p>"))
+    // However many rows, up to 32 columns are never too sparse.
+    let rows: String = "b\n".repeat(1000)
+    let narrow: String = "|${"a|".repeat(32)}\n|${"-|".repeat(32)}\n${rows}"
+    testing::expect(table_html(narrow).starts_with("<table>"))
+    let wider: String = "|${"a|".repeat(33)}\n|${"-|".repeat(33)}\n${rows}"
+    testing::expect(table_html(wider).starts_with("<p>"))
+}
+
+// `md2html` gives the same. Its search of the row leaves each of these to the search of the cell.
+test "a cell gets what a search of it finds, not what the row's found" {
+    // `*` is next to the end of the cell, not to a `|`.
+    let row = "|`a`|*b*|`c` \\| <xy:z>|\n"
+    testing::expect(table_html("|a|b|c|\n|-|-|-|\n${row}").contains("""
+        <td><code>a</code></td>
+        <td><em>b</em></td>
+        <td><code>c</code> | <a href="xy:z">xy:z</a></td>
+        """))
+    // In the row, the failed search from "``" hides closers of 32 backticks.
+    let longest: String = "`".repeat(32)
+    testing::expect(
+        table_html("|a|b|\n|-|-|\n|`` a|${longest} b${longest}|").contains(
+            "<td>`` a</td>\n<td><code> b</code></td>",
+        ),
+    )
+    // The failed search from the second comment keeps the first from being one.
+    testing::expect(
+        table_html("|a|b|\n|-|-|\n|<!-- a -->|<!-- b|").contains(
+            "<td>&lt;!-- a --&gt;</td>\n<td>&lt;!-- b</td>",
+        ),
+    )
+    // In the row's link the URL goes on past the cell.
+    let options = Options{ permissive_url_autolinks: true, tables: true, .. }
+    let link = "|a|b|c|\n|-|-|-|\n|[http://a/|&amp;|[]]()|"
+    testing::expect(to_html(link, options, HtmlOptions{ .. }).contains("<td>&amp;</td>"))
+}

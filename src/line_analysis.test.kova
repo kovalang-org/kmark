@@ -1,0 +1,251 @@
+import std::testing
+
+// The blocks of `text`, one on a line: what it is, then the text of each of its lines in quotes.
+// Containers are indented.
+fn (options: Options).block_list(text: String) String {
+    var context = Context.new(options, text)
+    var line: LineAnalysis = BLANK_LINE
+    var off: usize = 0
+    for off < text.len() {
+        off = context->analyze_line(text, off, mut line)
+        context->process_line(text, line)
+    }
+    context->end_current_block(text)
+    context->leave_child_containers(text, 0)
+    context->flush_blank_lines()
+
+    var out = ""
+    var depth: usize = 0
+    for block in context.blocks {
+        match block.kind {
+            BlockKind.End => {
+                depth -= 1
+                continue
+            }
+            _ => {}
+        }
+        if out.len() > 0 {
+            out->append("\n")
+        }
+        out->append("  ".repeat(depth))
+        out->append(block.kind.describe(text))
+        match block.kind {
+            BlockKind.Quote,
+            BlockKind.UnorderedList,
+            BlockKind.OrderedList,
+            BlockKind.ListItem,
+            BlockKind.Admonition => depth += 1
+            _ => {}
+        }
+        let first_line = usize(block.first_line)
+        for i in first_line..<(first_line + usize(block.line_count)) {
+            let shown: Line = context.lines[i]
+            let indent: usize
+            match block.kind {
+                BlockKind.ThematicBreak => continue
+                BlockKind.Code, BlockKind.Html => indent = shown.indent
+                _ => indent = 0
+            }
+            out->append(" '${" ".repeat(indent)}${text[shown.start..<shown.end]}'")
+        }
+    }
+    return out
+}
+
+fn (kind: BlockKind).describe(text: String) String {
+    match kind {
+        BlockKind.Quote => return "quote"
+        BlockKind.UnorderedList => {
+            if kind.loose {
+                return "ul loose"
+            }
+            return "ul"
+        }
+        BlockKind.OrderedList => {
+            if kind.loose {
+                return "ol ${kind.start} loose"
+            }
+            return "ol ${kind.start}"
+        }
+        BlockKind.ListItem => {
+            if kind.task_offset == 0 {
+                return "li"
+            }
+            let mark: String = text[kind.task_offset..=kind.task_offset]
+            return "li [${mark}] at ${kind.task_offset}"
+        }
+        BlockKind.Admonition => return kind.kind.name().clone()
+        BlockKind.End => return "end"
+        BlockKind.ThematicBreak => return "hr"
+        BlockKind.Heading => return "h${kind.level}"
+        BlockKind.Code => {
+            if kind.fenced {
+                return "fence"
+            }
+            return "code"
+        }
+        BlockKind.Html => return "html"
+        BlockKind.Paragraph => return "p"
+        BlockKind.Table => return "table ${kind.columns}"
+        BlockKind.BlankLines => return "blank ${kind.count}"
+    }
+}
+
+fn expect_blocks(cases: [][2]String) {
+    for example in cases {
+        testing::expect(COMMONMARK.block_list(example[0]) == example[1])
+    }
+}
+
+test "line endings" {
+    expect_blocks([
+        ["", ""],
+        ["a\nb\r\nc\rd", "p 'a' 'b' 'c' 'd'"],
+        ["a\n\r\nb", "p 'a'\np 'b'"],
+        ["a\r\r\nb\n\r", "p 'a'\np 'b'"],
+    ])
+}
+
+test "headings" {
+    expect_blocks([
+        ["# a #\n###### b##\n#c\n####### d", "h1 'a'\nh6 'b##'\np '#c' '####### d'"],
+        ["#\n## ##\n# a \\#", "h1 ''\nh2 ''\nh1 'a \\#'"],
+        ["a\nb\n===\nc\n-", "h1 'a' 'b'\nh2 'c'"],
+        ["a\n    ===\n= =", "p 'a' '===' '= ='"],
+        ["> a\n---", "quote\n  p 'a'\nhr"],
+    ])
+    let permissive = Options{ permissive_atx_headings: true, .. }
+    testing::expect(permissive.block_list("#a#") == "h1 'a'")
+}
+
+test "thematic breaks" {
+    expect_blocks([
+        [
+            "***\n - - -\n_ __\t_ \n--\n* * a",
+            "hr\nhr\nhr\np '--'\nul\n  li\n    ul\n      li\n        p 'a'",
+        ],
+        ["- a\n***\n- b", "ul\n  li\n    p 'a'\nhr\nul\n  li\n    p 'b'"],
+    ])
+}
+
+test "code" {
+    expect_blocks([
+        ["    a\n\n      b\n  c", "code 'a' '' '  b'\np 'c'"],
+        ["a\n    b", "p 'a' 'b'"],
+        ["  ``` x\n   a\n b\n ````\nc", "fence '  ``` x' ' a' 'b'\np 'c'"],
+        ["~~~ `\na\n~~\n```\n", "fence '~~~ `' 'a' '~~' '```'"],
+        ["``` a`\n", "p '``` a`'"],
+        ["> ```\n> a\nb", "quote\n  fence '```' 'a'\np 'b'"],
+        ["```\n\ta\n  b\n\n   ```\nc", "fence '```' '\ta' '  b' ''\np 'c'"],
+        ["  ```\n   a\nb\n   ~~~\n", "fence '  ```' ' a' 'b' ' ~~~'"],
+        ["\ta \n\t\tb\n\t\nc\n\td", "code 'a ' '\tb' ''\np 'c' 'd'"],
+        // The rest of a tab that a container takes a part of becomes spaces.
+        ["-\t\ta", "ul\n  li\n    code '  a'"],
+    ])
+    let no_code = Options{ indented_code_blocks: false, .. }
+    testing::expect(no_code.block_list("        a\n\n     # b") == "p 'a'\nh1 'b'")
+}
+
+test "HTML" {
+    expect_blocks([
+        ["<script>\n\na</pre> b\nc", "html '<script>' '' 'a</pre> b'\np 'c'"],
+        ["<!-- a\n\n--> b\nc", "html '<!-- a' '' '--> b'\np 'c'"],
+        [
+            "<?a?>b\nc\n<!A\n>\n<![CDATA[\n]]>\n",
+            "html '<?a?>b'\np 'c'\nhtml '<!A' '>'\nhtml '<![CDATA[' ']]>'",
+        ],
+        ["<DIV\na\n\nb", "html '<DIV' 'a'\np 'b'"],
+        ["a\n</h1>\n", "p 'a'\nhtml '</h1>'"],
+        ["<divs", "p '<divs'"],
+        ["a\n<b>", "p 'a' '<b>'"],
+        ["<b>\na", "html '<b>' 'a'"],
+        ["<b> a", "p '<b> a'"],
+        ["<pre/>", "p '<pre/>'"],
+        ["> <div>\na", "quote\n  html '<div>'\np 'a'"],
+        // md4c looks for the end of the block only where another byte follows.
+        ["<!-- a -->", "html '<!-- a -->'"],
+    ])
+    let no_html = Options{ html_blocks: false, .. }
+    testing::expect(no_html.block_list("<div>") == "p '<div>'")
+}
+
+test "quotes and lazy lines" {
+    expect_blocks([
+        ["> a\nb\n>c\n\nd", "quote\n  p 'a' 'b' 'c'\np 'd'"],
+        ["> > a\n> b\n>\n> c", "quote\n  quote\n    p 'a' 'b'\n  p 'c'"],
+        [">     a\n>  b", "quote\n  code 'a'\n  p 'b'"],
+    ])
+}
+
+test "lists" {
+    expect_blocks([
+        ["- a\n- b\n+ c", "ul\n  li\n    p 'a'\n  li\n    p 'b'\nul\n  li\n    p 'c'"],
+        ["- a\n\n- b", "ul loose\n  li\n    p 'a'\n  li\n    p 'b'"],
+        [
+            "- a\n  - b\n\n    c\n- d",
+            "ul\n  li\n    p 'a'\n    ul loose\n      li\n        p 'b'\n        p 'c'\n  li\n    p 'd'",
+        ],
+        ["3. a\n3) b", "ol 3\n  li\n    p 'a'\nol 3\n  li\n    p 'b'"],
+        ["1234567890. a", "p '1234567890. a'"],
+        ["a\n1. b\n", "p 'a'\nol 1\n  li\n    p 'b'"],
+        ["a\n2. b\n-\n*", "h2 'a' '2. b'\nul\n  li"],
+        ["a\n+\n+ b", "p 'a' '+'\nul\n  li\n    p 'b'"],
+        ["1. a\n\n  b", "ol 1\n  li\n    p 'a'\np 'b'"],
+    ])
+}
+
+test "an item can't start with two blank lines" {
+    expect_blocks([
+        ["-\n  a", "ul\n  li\n    p 'a'"],
+        ["-\n\n  a", "ul\n  li\np 'a'"],
+        // Definitions leave no block but are contents.
+        ["- [a]: b\n\n\n  c", "ul loose\n  li\n    p 'c'"],
+    ])
+}
+
+test "only with their options: tasks, admonitions, tables, blank lines" {
+    expect_blocks([
+        ["- [x] a", "ul\n  li\n    p '[x] a'"],
+        ["> [!NOTE]\n> a", "quote\n  p '[!NOTE]' 'a'"],
+        ["a|b\n-|-", "p 'a|b' '-|-'"],
+    ])
+    let tasks = Options{ task_lists: true, .. }
+    testing::expect(
+        tasks.block_list("- [x] a\n- [ ]\n- [y] b\n> [x]")
+        == "ul\n  li [x] at 3\n    p 'a'\n  li [ ] at 11\n    p ''\n  li\n    p '[y] b'\nquote\n  p '[x]'",
+    )
+    let admonitions = Options{ admonitions: true, .. }
+    testing::expect(
+        admonitions.block_list("> [!tip]\n> a\n\n> [!NOTE] b")
+        == "tip\n  p 'a'\nquote\n  p '[!NOTE] b'",
+    )
+    let tables = Options{ tables: true, .. }
+    testing::expect(
+        tables.block_list("a|b\n:-:|-\nc\n\nd\ne\n-|-")
+        == "table 2 'a|b' ':-:|-' 'c'\np 'd' 'e' '-|-'",
+    )
+    testing::expect(tables.block_list("a\n---") == "h2 'a'")
+    testing::expect(tables.block_list("a\n|-") == "table 1 'a' '|-'")
+    let blank_lines = Options{ preserve_blank_lines: true, .. }
+    testing::expect(
+        blank_lines.block_list("\na\n\n\n# b\n\n") == "blank 1\np 'a'\nblank 2\nh1 'b'\nblank 1",
+    )
+    // A closing fence only acts as a blank line.
+    testing::expect(blank_lines.block_list("```\na\n```\nb") == "fence '```' 'a'\np 'b'")
+    // The blank line before the list keeps it from getting loose, as in md4c.
+    testing::expect(
+        blank_lines.block_list("\n- a\n\n- b")
+        == "blank 1\nul\n  li\n    p 'a'\n    blank 1\n  li\n    p 'b'",
+    )
+}
+
+test "definitions at the start of a paragraph" {
+    expect_blocks([
+        ["[a]: b\nc", "p 'c'"],
+        ["[a]: b\n[c]: d\n\n", ""],
+        ["[a]: b\n===\nc", "p '===' 'c'"],
+        ["[a]: b\nc\n===", "h1 'c'"],
+        ["[a]: b\n*** \nc", "hr\np 'c'"],
+        ["a\n[b]: c", "p 'a' '[b]: c'"],
+    ])
+}

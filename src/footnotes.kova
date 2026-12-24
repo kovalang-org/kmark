@@ -1,0 +1,108 @@
+// Footnote definitions (md4c.c, "Footnote Definitions").
+
+struct Footnotes {
+    table: LabelTable = LabelTable{ .. },
+    // By the index of their label in `table`.
+    defs: List<FootnoteDef> = List<FootnoteDef>.new(),
+    // The lines of all the definitions, one after the other.
+    lines: List<Line> = List<Line>.new(),
+    // The definitions referred to, in order of the first reference: a footnote's id is its place
+    // here, from 1.
+    order: List<usize> = List<usize>.new(),
+}
+
+struct FootnoteDef {
+    label: TextRange,
+    first_line: usize,
+    line_count: usize,
+    // 0 until the first reference.
+    id: usize = 0,
+    reference_count: usize = 0,
+}
+
+// What a reference tells the handler.
+struct FootnoteReference {
+    id: usize,
+    reference: usize,
+}
+
+// The end of the footnote label at `off`, where its `]` is, or null. A label has no whitespace and
+// no brackets, and a limit: https://github.com/mity/md4c/issues/380.
+fn scan_footnote_label(text: String, off: usize) ?usize {
+    var end: usize = off
+    for end < text.len() && end - off <= 75 && is_footnote_label_byte(text[end]) {
+        end += 1
+    }
+    if end == off || end == text.len() || text[end] != ']' {
+        return null
+    }
+    return end
+}
+
+fn is_footnote_label_byte(b: u8) bool {
+    return !is_whitespace(b) && b != '[' && b != ']'
+}
+
+// Whether `line` starts with `[^label]:`, whatever the length of the label.
+fn starts_footnote_definition(text: String, line: Line) bool {
+    if line.start + 3 >= line.end || !has_at(text, line.start, "[^") {
+        return false
+    }
+    let label_start: usize = line.start + 2
+    var i: usize = label_start
+    for i < line.end && is_footnote_label_byte(text[i]) {
+        i += 1
+    }
+    return i > label_start && i + 1 < line.end && has_at(text, i, "]:")
+}
+
+// Stores the definition that `lines` start with, `[^` being sure, and returns how many of them it
+// takes, or 0 if they don't start with one.
+fn (footnotes: mut Footnotes)->take_footnote_definition(text: String, lines: []Line) usize {
+    let first: Line = lines[0]
+    let label_start: usize = first.start + 2
+    let label_end: ?usize = scan_footnote_label(text, label_start)
+    if label_end == null || label_end + 1 >= first.end || text[label_end + 1] != ':' {
+        return 0
+    }
+    let contents: usize = skip_whitespace(text, label_end + 2, first.end)
+
+    // The rest of the paragraph belongs to the footnote, up to the next definition.
+    var line_count: usize = 1
+    for line_count < lines.len() && !starts_footnote_definition(text, lines[line_count]) {
+        line_count += 1
+    }
+
+    let first_line: usize = footnotes.lines.len()
+    if contents < first.end || line_count == 1 {
+        footnotes.lines->push(Line{ start: contents, end: first.end, .. })
+    }
+    footnotes.lines->append(lines[1..<line_count])
+
+    let label = TextRange{ start: label_start, end: label_end, .. }
+    footnotes.table->add_label(text, label)
+    footnotes.defs->push(
+        FootnoteDef{
+            label: label,
+            first_line: first_line,
+            line_count: footnotes.lines.len() - first_line,
+            ..
+        },
+    )
+    return line_count
+}
+
+// Counts a reference to `label`, or returns null if it isn't defined.
+fn (footnotes: mut Footnotes)->reference(text: String, label: String) ?FootnoteReference {
+    let index: ?usize = footnotes.table.lookup(text, label)
+    if index == null {
+        return null
+    }
+    let def: mut FootnoteDef = mut footnotes.defs[index]
+    if def.id == 0 {
+        footnotes.order->push(index)
+        def.id = footnotes.order.len()
+    }
+    def.reference_count += 1
+    return FootnoteReference{ id: def.id, reference: def.reference_count }
+}

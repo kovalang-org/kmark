@@ -1,0 +1,422 @@
+import std
+import std::utf8
+
+// The HTML renderer (md4c-html.c).
+
+pub struct HtmlOptions {
+    // Writes entities as they are in the Markdown.
+    pub verbatim_entities: bool = false,
+    pub skip_utf8_bom: bool = false,
+    pub xhtml: bool = false,
+}
+
+// Writes the document as HTML at the end of `out`: what goes inside `<body>`.
+pub struct HtmlRenderer implements Handler {
+    pub out: String = "",
+    options: HtmlOptions,
+    // More than 0 inside the description of an image, which goes into an attribute without tags.
+    image_nesting_level: usize = 0,
+    html_escapes: ByteSearch,
+    url_escapes: ByteSearch,
+    // The characters of the entity being written.
+    entity: String = "",
+}
+
+pub fn HtmlRenderer.new(options: HtmlOptions) HtmlRenderer {
+    var url_escapes = ByteSet.of("")
+    for i, member in mut url_escapes.members {
+        let b = u8(i)
+        member.* = !is_alphanumeric(b) && !"~-_.+!*(),%#@?=;:/$\0".contains(String.over([b]))
+    }
+    return HtmlRenderer{
+        options: options,
+        html_escapes: ByteSearch.new(html_escapes(true)),
+        url_escapes: ByteSearch.new(url_escapes),
+        ..
+    }
+}
+
+// The bytes that HTML needs escaped, with `nul` also the one it needs replaced.
+fn html_escapes(nul: bool) ByteSet {
+    var set = ByteSet.of("\"&'<>")
+    if nul {
+        set->add("\0")
+    }
+    return set
+}
+
+const HEX_DIGITS: String = "0123456789ABCDEF"
+
+// Where a text goes, which decides how it is escaped.
+enum Escaping implements std::Equality {
+    Html,
+    Url,
+}
+
+// `escapes` finds the bytes that `escaping` is for.
+fn append_escaped(out: mut String, escapes: ByteSearch, text: String, escaping: Escaping) {
+    var start: usize = 0
+    for {
+        let off: usize = escapes.find(text, start, text.len())
+        out->append(text[start..<off])
+        if off == text.len() {
+            return
+        }
+        let b: u8 = text[off]
+        if b == '&' {
+            out->append("&amp;")
+        } else if escaping == Escaping.Url {
+            out->push('%')
+            out->push(HEX_DIGITS[usize(b >> 4)])
+            out->push(HEX_DIGITS[usize(b & 0x0F)])
+        } else {
+            match b {
+                '"' => out->append("&quot;")
+                '\'' => out->append("&#x27;")
+                '<' => out->append("&lt;")
+                '>' => out->append("&gt;")
+                // A NUL: the parser has sent U+FFFD for it, but it also starts the text after that.
+                _ => {}
+            }
+        }
+        start = off + 1
+    }
+}
+
+fn (html: mut HtmlRenderer)->append_escaped(text: String, escaping: Escaping) {
+    match escaping {
+        Escaping.Html => append_escaped(mut html.out, html.html_escapes, text, escaping)
+        Escaping.Url => append_escaped(mut html.out, html.url_escapes, text, escaping)
+    }
+}
+
+fn append_code_point(out: mut String, code_point: u32) {
+    if code_point == 0 {
+        out->append("\u{FFFD}")
+    } else {
+        // Writes U+FFFD for a surrogate and for what lies past Unicode.
+        utf8::push(mut out, code_point)
+    }
+}
+
+// Writes the characters `text`, such as `&amp;`, stands for, or `text` itself if its name is
+// unknown or the options ask for it.
+fn (html: mut HtmlRenderer)->append_entity(text: String, escaping: Escaping) {
+    if html.options.verbatim_entities {
+        html.out->append(text)
+        return
+    }
+    // Too short for an entity such as `&#1;`. The parser sends none of these, but a caller may.
+    if text.len() < 4 {
+        html->append_escaped(text, escaping)
+        return
+    }
+    let name: String = text[1..<(text.len() - 1)]
+    html.entity->clear()
+    if name[0] == '#' {
+        let base: u32
+        let digits: String
+        if name[1] == 'x' || name[1] == 'X' {
+            base = 16
+            digits = name[2..]
+        } else {
+            base = 10
+            digits = name[1..]
+        }
+        var code_point: u32 = 0
+        for b in digits.bytes() {
+            // What is past Unicode stays so, however many digits a caller sends.
+            if code_point <= 0x10FFFF {
+                code_point = code_point * base + hex_val(b)
+            }
+        }
+        append_code_point(mut html.entity, code_point)
+    } else {
+        let code_points: ?[2]u32 = entity_lookup(name)
+        if code_points == null {
+            html->append_escaped(text, escaping)
+            return
+        }
+        append_code_point(mut html.entity, code_points[0])
+        if code_points[1] != 0 {
+            append_code_point(mut html.entity, code_points[1])
+        }
+    }
+    match escaping {
+        Escaping.Html => append_escaped(mut html.out, html.html_escapes, html.entity, escaping)
+        Escaping.Url => append_escaped(mut html.out, html.url_escapes, html.entity, escaping)
+    }
+}
+
+fn (html: mut HtmlRenderer)->append_attribute(attribute: Attribute, escaping: Escaping) {
+    for piece in attribute.pieces() {
+        match piece.kind {
+            TextKind.Nul => html.out->append("\u{FFFD}")
+            TextKind.Entity => html->append_entity(piece.text, escaping)
+            _ => html->append_escaped(piece.text, escaping)
+        }
+    }
+}
+
+fn (html: mut HtmlRenderer)->open_list_item(task: ?Task) {
+    if task == null {
+        html.out->append("<li>")
+        return
+    }
+    let checked: bool = task.mark != ' '
+    html.out->append(
+        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled",
+    )
+    if html.options.xhtml {
+        html.out->append("=\"true\"")
+    }
+    if checked {
+        html.out->append(" checked")
+        if html.options.xhtml {
+            html.out->append("=\"true\"")
+        }
+    }
+    if html.options.xhtml {
+        html.out->append(" />")
+    } else {
+        html.out->append(">")
+    }
+}
+
+fn (html: mut HtmlRenderer)->open_code_block(language: Attribute) {
+    html.out->append("<pre><code")
+    if !language.is_empty() {
+        html.out->append(" class=\"")
+        if !language.starts_with("language-") {
+            html.out->append("language-")
+        }
+        html->append_attribute(language, Escaping.Html)
+        html.out->append("\"")
+    }
+    html.out->append(">")
+}
+
+fn (html: mut HtmlRenderer)->open_table_cell(tag: String, align: Align) {
+    html.out->append("<${tag}")
+    match align {
+        Align.Unspecified => html.out->append(">")
+        Align.Left => html.out->append(" align=\"left\">")
+        Align.Center => html.out->append(" align=\"center\">")
+        Align.Right => html.out->append(" align=\"right\">")
+    }
+}
+
+fn (html: mut HtmlRenderer)->close_footnote(id: usize, reference_count: usize) {
+    for reference in 1..=reference_count {
+        if reference > 1 {
+            html.out->append(" ")
+        }
+        html.out->append(
+            "<a href=\"#fnref-${id}-${reference}\" class=\"footnote-backref\">&#8617;</a>",
+        )
+    }
+    html.out->append("\n</li>\n")
+}
+
+fn (html: mut HtmlRenderer)->append_title(title: Attribute) {
+    if !title.is_empty() {
+        html.out->append("\" title=\"")
+        html->append_attribute(title, Escaping.Html)
+    }
+}
+
+pub fn (html: mut HtmlRenderer)->enter_block(block: Block) !Stopped {
+    match block {
+        Block.Document, Block.HtmlBlock => {}
+        Block.Quote => html.out->append("<blockquote>\n")
+        Block.UnorderedList => html.out->append("<ul>\n")
+        Block.OrderedList => {
+            if block.start == 1 {
+                html.out->append("<ol>\n")
+            } else {
+                html.out->append("<ol start=\"${block.start}\">\n")
+            }
+        }
+        Block.ListItem => html->open_list_item(block.task)
+        Block.ThematicBreak => {
+            if html.options.xhtml {
+                html.out->append("<hr />\n")
+            } else {
+                html.out->append("<hr>\n")
+            }
+        }
+        Block.Heading => html.out->append("<h${block.level}>")
+        Block.CodeBlock => html->open_code_block(block.language)
+        Block.Paragraph => html.out->append("<p>")
+        Block.Table => html.out->append("<table>\n")
+        Block.TableHead => html.out->append("<thead>\n")
+        Block.TableBody => html.out->append("<tbody>\n")
+        Block.TableRow => html.out->append("<tr>\n")
+        Block.TableHeaderCell => html->open_table_cell("th", block.align)
+        Block.TableCell => html->open_table_cell("td", block.align)
+        Block.FootnoteSection => html.out->append("<section class=\"footnotes\">\n<ol>\n")
+        Block.Footnote => html.out->append("<li id=\"fn-${block.id}\">\n")
+        Block.Admonition => {
+            let name: String = block.kind.name()
+            html.out->append(
+                "<div class=\"admonition-${name}\"><p class=\"admonition-title\">${name}</p>",
+            )
+        }
+        Block.BlankLines => {
+            // The first only separates two blocks, as anywhere.
+            for _ in 1..<block.count {
+                if html.options.xhtml {
+                    html.out->append("<br/>\n")
+                } else {
+                    html.out->append("<br>\n")
+                }
+            }
+        }
+    }
+}
+
+pub fn (html: mut HtmlRenderer)->leave_block(block: Block) !Stopped {
+    match block {
+        Block.Document, Block.ThematicBreak, Block.HtmlBlock, Block.BlankLines => {}
+        Block.Quote => html.out->append("</blockquote>\n")
+        Block.UnorderedList => html.out->append("</ul>\n")
+        Block.OrderedList => html.out->append("</ol>\n")
+        Block.ListItem => html.out->append("</li>\n")
+        Block.Heading => html.out->append("</h${block.level}>\n")
+        Block.CodeBlock => html.out->append("</code></pre>\n")
+        Block.Paragraph => html.out->append("</p>\n")
+        Block.Table => html.out->append("</table>\n")
+        Block.TableHead => html.out->append("</thead>\n")
+        Block.TableBody => html.out->append("</tbody>\n")
+        Block.TableRow => html.out->append("</tr>\n")
+        Block.TableHeaderCell => html.out->append("</th>\n")
+        Block.TableCell => html.out->append("</td>\n")
+        Block.FootnoteSection => html.out->append("</ol>\n</section>\n")
+        Block.Footnote => html->close_footnote(block.id, block.reference_count)
+        Block.Admonition => html.out->append("</div>\n")
+    }
+}
+
+pub fn (html: mut HtmlRenderer)->enter_span(span: Span) !Stopped {
+    let inside_image: bool = html.image_nesting_level > 0
+    match span {
+        Span.Image => html.image_nesting_level += 1
+        _ => {}
+    }
+    if inside_image {
+        return
+    }
+    match span {
+        Span.Emphasis => html.out->append("<em>")
+        Span.Strong => html.out->append("<strong>")
+        Span.Underline => html.out->append("<u>")
+        Span.Link => {
+            html.out->append("<a href=\"")
+            html->append_attribute(span.destination, Escaping.Url)
+            html->append_title(span.title)
+            html.out->append("\">")
+        }
+        Span.Image => {
+            html.out->append("<img src=\"")
+            html->append_attribute(span.source, Escaping.Url)
+            html.out->append("\" alt=\"")
+        }
+        Span.Code => html.out->append("<code>")
+        Span.Insert => html.out->append("<ins>")
+        Span.Strikethrough => html.out->append("<del>")
+        Span.Spoiler => html.out->append("<x-spoiler>")
+        Span.Superscript => html.out->append("<sup>")
+        Span.Subscript => html.out->append("<sub>")
+        Span.Highlight => html.out->append("<mark>")
+        Span.Math => html.out->append("<x-equation>")
+        Span.DisplayMath => html.out->append("<x-equation type=\"display\">")
+        Span.WikiLink => {
+            html.out->append("<x-wikilink data-target=\"")
+            html->append_attribute(span.target, Escaping.Html)
+            html.out->append("\">")
+        }
+        Span.FootnoteReference => {
+            html.out->append(
+                "<sup><a href=\"#fn-${span.id}\" id=\"fnref-${span.id}-${span.reference}\">${span.id}</a></sup>",
+            )
+        }
+    }
+}
+
+pub fn (html: mut HtmlRenderer)->leave_span(span: Span) !Stopped {
+    match span {
+        Span.Image => {
+            // A caller may leave an image it never entered.
+            if html.image_nesting_level > 0 {
+                html.image_nesting_level -= 1
+            }
+        }
+        _ => {}
+    }
+    if html.image_nesting_level > 0 {
+        return
+    }
+    match span {
+        Span.Emphasis => html.out->append("</em>")
+        Span.Strong => html.out->append("</strong>")
+        Span.Underline => html.out->append("</u>")
+        Span.Link => html.out->append("</a>")
+        Span.Image => {
+            html->append_title(span.title)
+            if html.options.xhtml {
+                html.out->append("\" />")
+            } else {
+                html.out->append("\">")
+            }
+        }
+        Span.Code => html.out->append("</code>")
+        Span.Insert => html.out->append("</ins>")
+        Span.Strikethrough => html.out->append("</del>")
+        Span.Spoiler => html.out->append("</x-spoiler>")
+        Span.Superscript => html.out->append("</sup>")
+        Span.Subscript => html.out->append("</sub>")
+        Span.Highlight => html.out->append("</mark>")
+        Span.Math, Span.DisplayMath => html.out->append("</x-equation>")
+        Span.WikiLink => html.out->append("</x-wikilink>")
+        Span.FootnoteReference => {}
+    }
+}
+
+pub fn (html: mut HtmlRenderer)->text(kind: TextKind, text: String, clean: bool) !Stopped {
+    let inside_image: bool = html.image_nesting_level > 0
+    match kind {
+        TextKind.Nul => html.out->append("\u{FFFD}")
+        TextKind.HardBreak => {
+            if inside_image {
+                html.out->append(" ")
+            } else if html.options.xhtml {
+                html.out->append("<br />\n")
+            } else {
+                html.out->append("<br>\n")
+            }
+        }
+        TextKind.SoftBreak => {
+            if inside_image {
+                html.out->append(" ")
+            } else {
+                html.out->append("\n")
+            }
+        }
+        TextKind.Html => {
+            // Raw HTML would break out of the `alt` attribute.
+            if inside_image {
+                html->append_escaped(text, Escaping.Html)
+            } else {
+                html.out->append(text)
+            }
+        }
+        TextKind.Entity => html->append_entity(text, Escaping.Html)
+        _ => {
+            if clean {
+                html.out->append(text)
+            } else {
+                html->append_escaped(text, Escaping.Html)
+            }
+        }
+    }
+}

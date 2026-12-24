@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Tests the C library: C11 and C++, the static and the shared library, dev and release, the README's examples and the
+# exported names, then under Clang's sanitizers. Leaves `filter` beside the release library, for tools/conformance.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+warnings=(-Wall -Wextra -Werror)
+ext=so
+if [[ $(uname) == Darwin ]]; then ext=dylib; fi
+
+for mode in dev release; do
+  build=(build); [ $mode = dev ] || build+=(--release)
+  tools/kova "${build[@]}" > /dev/null
+  out=kova-out/$mode
+  for compiler in "cc -std=c11 -pedantic" "c++ -std=c++17 -x c++"; do
+    for library in "$out/libkmark.a -lm" "$out/libkmark.$ext -Wl,-rpath,$PWD/$out"; do
+      echo "$mode: $compiler, $library"
+      # shellcheck disable=SC2086 # both are lists of arguments
+      $compiler "${warnings[@]}" -I$out c/test/test.c -x none $library -pthread -o "$work/test"
+      "$work/test"
+    done
+    $compiler "${warnings[@]}" -O2 -I$out c/test/filter.c -x none $out/libkmark.a -lm -o $out/filter
+  done
+  if [[ $ext == dylib ]]; then
+    exported=$(nm -gUj "$out/libkmark.dylib" | sed "s/^_//" | sort)
+  else
+    exported=$(nm -D --defined-only "$out/libkmark.so" | awk '{ print $3 }' | sort)
+  fi
+  declared=$(grep -o 'kmark_[a-z_]*(' $out/kmark.h | tr -d '(' | sort)
+  [ "$exported" = "$declared" ] || { echo "exports:" "$exported"; echo "header:" "$declared"; exit 1; }
+done
+
+echo "the README's examples"
+block() { sed -n "/^\`\`\`$1\$/,/^\`\`\`\$/p" c/README.md | sed '1d;$d'; }
+printf '<h1>Hello</h1>\n<p>Some <em>text</em>, <del>old</del> new.</p>\n' > "$work/expected"
+block c > "$work/example.c"
+cc -std=c11 -Wall -Wextra -Werror -I"$out" "$work/example.c" -L"$out" -lkmark -Wl,-rpath,"$PWD/$out" -o "$work/example"
+"$work/example" | diff "$work/expected" -
+block python | sed "s/libkmark\\.so/libkmark.$ext/" > "$work/example.py"
+python3 "$work/example.py" | diff "$work/expected" -
+
+for sanitizer in address,undefined thread; do
+  echo "sanitizer: $sanitizer"
+  case $sanitizer in thread) flag=--sanitize=thread out=kova-out/dev-sanitize-thread ;; *) flag=--sanitize out=kova-out/dev-sanitize ;; esac
+  tools/kova build $flag > /dev/null
+  clang -std=c11 "${warnings[@]}" -g -fsanitize=$sanitizer -I$out c/test/test.c $out/libkmark.a -lm -pthread -o "$work/test"
+  "$work/test"
+done
+echo "all pass"

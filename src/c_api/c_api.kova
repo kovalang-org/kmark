@@ -1,0 +1,322 @@
+// kmark for C, and for every language that calls C. c/README.md has the manner and examples.
+
+import kmark
+import std::math
+import std::ptr
+
+// Options: the bits of `options` in `kmark_new`, joined with `|`. 0 is CommonMark. The first is
+// several of them, as near to GitHub's Markdown as the extensions get.
+export const KMARK_OPTION_GITHUB: u64 = (
+    KMARK_OPTION_URL_AUTOLINKS
+    | KMARK_OPTION_EMAIL_AUTOLINKS
+    | KMARK_OPTION_WWW_AUTOLINKS
+    | KMARK_OPTION_TABLES
+    | KMARK_OPTION_STRIKETHROUGH
+    | KMARK_OPTION_TASK_LISTS
+    | KMARK_OPTION_ADMONITIONS
+    | KMARK_OPTION_FOOTNOTES
+)
+export const KMARK_OPTION_TABLES: u64 = 1 << 0
+export const KMARK_OPTION_STRIKETHROUGH: u64 = 1 << 1
+export const KMARK_OPTION_TASK_LISTS: u64 = 1 << 2
+// Links from plain `https://...`, `me@example.com` and `www....`.
+export const KMARK_OPTION_URL_AUTOLINKS: u64 = 1 << 3
+export const KMARK_OPTION_EMAIL_AUTOLINKS: u64 = 1 << 4
+export const KMARK_OPTION_WWW_AUTOLINKS: u64 = 1 << 5
+// `> [!NOTE]`
+export const KMARK_OPTION_ADMONITIONS: u64 = 1 << 6
+// `[^label]`
+export const KMARK_OPTION_FOOTNOTES: u64 = 1 << 7
+// `$...$` and `$$...$$`
+export const KMARK_OPTION_MATH: u64 = 1 << 8
+// `[[target]]` and `[[target|label]]`
+export const KMARK_OPTION_WIKI_LINKS: u64 = 1 << 9
+// `_..._` is an underline and no emphasis.
+export const KMARK_OPTION_UNDERLINE: u64 = 1 << 10
+// `||...||`
+export const KMARK_OPTION_SPOILERS: u64 = 1 << 11
+// `^...^`
+export const KMARK_OPTION_SUPERSCRIPTS: u64 = 1 << 12
+// `~...~`
+export const KMARK_OPTION_SUBSCRIPTS: u64 = 1 << 13
+// `==...==`
+export const KMARK_OPTION_HIGHLIGHT: u64 = 1 << 14
+// `++...++`
+export const KMARK_OPTION_INSERT: u64 = 1 << 15
+// `#heading` without a space.
+export const KMARK_OPTION_PERMISSIVE_HEADINGS: u64 = 1 << 16
+// Every line break in a paragraph is a hard one.
+export const KMARK_OPTION_HARD_BREAKS: u64 = 1 << 17
+// Each run of whitespace in normal text becomes one space.
+export const KMARK_OPTION_COLLAPSE_WHITESPACE: u64 = 1 << 18
+// Of the blank lines between two blocks each after the first is a `<br>`.
+export const KMARK_OPTION_BLANK_LINES: u64 = 1 << 19
+export const KMARK_OPTION_NO_INDENTED_CODE: u64 = 1 << 20
+export const KMARK_OPTION_NO_HTML_BLOCKS: u64 = 1 << 21
+export const KMARK_OPTION_NO_HTML_SPANS: u64 = 1 << 22
+// Leaves out a byte order mark at the start.
+export const KMARK_OPTION_SKIP_BOM: u64 = 1 << 23
+// For kmark_html alone: XHTML, and entities as they are in the Markdown.
+export const KMARK_OPTION_XHTML: u64 = 1 << 24
+export const KMARK_OPTION_VERBATIM_ENTITIES: u64 = 1 << 25
+
+const ALL_OPTIONS: u64 = (1 << 26) - 1
+
+// Errors, all negative.
+// The Markdown has 4 GiB or more.
+export const KMARK_ERROR_TOO_LARGE: i32 = -1
+
+// What `event` is when `kmark_parse` calls `on_event`.
+export const KMARK_EVENT_ENTER: u32 = 1
+export const KMARK_EVENT_LEAVE: u32 = 2
+export const KMARK_EVENT_TEXT: u32 = 3
+
+// What `kind` is: after KMARK_EVENT_ENTER and KMARK_EVENT_LEAVE a block or a span. Beside it, its details.
+export const KMARK_BLOCK_DOCUMENT: u32 = 100
+export const KMARK_BLOCK_QUOTE: u32 = 101
+// TIGHT, MARK (`-`, `+` or `*`)
+export const KMARK_BLOCK_UNORDERED_LIST: u32 = 102
+// START, TIGHT, MARK (`.` or `)`)
+export const KMARK_BLOCK_ORDERED_LIST: u32 = 103
+// Of a task: MARK (`x`, `X` or a space) and OFFSET, where the mark is in the Markdown
+export const KMARK_BLOCK_LIST_ITEM: u32 = 104
+export const KMARK_BLOCK_THEMATIC_BREAK: u32 = 105
+// LEVEL
+export const KMARK_BLOCK_HEADING: u32 = 106
+// INFO, LANGUAGE, MARK (the fence's character; none for indented code)
+export const KMARK_BLOCK_CODE: u32 = 107
+export const KMARK_BLOCK_HTML: u32 = 108
+export const KMARK_BLOCK_PARAGRAPH: u32 = 109
+// COLUMNS
+export const KMARK_BLOCK_TABLE: u32 = 110
+export const KMARK_BLOCK_TABLE_HEAD: u32 = 111
+export const KMARK_BLOCK_TABLE_BODY: u32 = 112
+export const KMARK_BLOCK_TABLE_ROW: u32 = 113
+// ALIGN, as for the next
+export const KMARK_BLOCK_TABLE_HEADER_CELL: u32 = 114
+export const KMARK_BLOCK_TABLE_CELL: u32 = 115
+export const KMARK_BLOCK_FOOTNOTE_SECTION: u32 = 116
+// ID, LABEL, COUNT (of the references to it)
+export const KMARK_BLOCK_FOOTNOTE: u32 = 117
+// NAME (`note`, `tip`, `important`, `warning` or `caution`)
+export const KMARK_BLOCK_ADMONITION: u32 = 118
+// COUNT
+export const KMARK_BLOCK_BLANK_LINES: u32 = 119
+
+export const KMARK_SPAN_EMPHASIS: u32 = 200
+export const KMARK_SPAN_STRONG: u32 = 201
+// DESTINATION, TITLE, AUTOLINK
+export const KMARK_SPAN_LINK: u32 = 202
+// DESTINATION, TITLE. What is inside is the description, which can hold spans too.
+export const KMARK_SPAN_IMAGE: u32 = 203
+export const KMARK_SPAN_CODE: u32 = 204
+export const KMARK_SPAN_INSERT: u32 = 205
+export const KMARK_SPAN_STRIKETHROUGH: u32 = 206
+export const KMARK_SPAN_MATH: u32 = 207
+export const KMARK_SPAN_DISPLAY_MATH: u32 = 208
+// DESTINATION
+export const KMARK_SPAN_WIKI_LINK: u32 = 209
+export const KMARK_SPAN_UNDERLINE: u32 = 210
+export const KMARK_SPAN_SPOILER: u32 = 211
+export const KMARK_SPAN_SUPERSCRIPT: u32 = 212
+export const KMARK_SPAN_SUBSCRIPT: u32 = 213
+// ID, LABEL, COUNT (1 for the first reference to its footnote)
+export const KMARK_SPAN_FOOTNOTE_REFERENCE: u32 = 214
+export const KMARK_SPAN_HIGHLIGHT: u32 = 215
+
+// After KMARK_EVENT_TEXT, `kind` is one of these. Entities are decoded. The text of a break is "\n".
+// One text of code or HTML can hold several lines, or a part of one.
+export const KMARK_TEXT_NORMAL: u32 = 300
+export const KMARK_TEXT_SOFT_BREAK: u32 = 301
+export const KMARK_TEXT_HARD_BREAK: u32 = 302
+export const KMARK_TEXT_CODE: u32 = 303
+export const KMARK_TEXT_HTML: u32 = 304
+export const KMARK_TEXT_MATH: u32 = 305
+
+// Details that are numbers, for `kmark_detail_number`.
+export const KMARK_DETAIL_LEVEL: u32 = 1
+export const KMARK_DETAIL_START: u32 = 2
+export const KMARK_DETAIL_TIGHT: u32 = 3
+export const KMARK_DETAIL_MARK: u32 = 4
+export const KMARK_DETAIL_OFFSET: u32 = 5
+export const KMARK_DETAIL_COLUMNS: u32 = 6
+export const KMARK_DETAIL_ALIGN: u32 = 7
+export const KMARK_DETAIL_ID: u32 = 8
+export const KMARK_DETAIL_COUNT: u32 = 9
+export const KMARK_DETAIL_AUTOLINK: u32 = 10
+// Details that are texts, for `kmark_detail_text`.
+export const KMARK_DETAIL_DESTINATION: u32 = 50
+export const KMARK_DETAIL_TITLE: u32 = 51
+export const KMARK_DETAIL_INFO: u32 = 52
+export const KMARK_DETAIL_LANGUAGE: u32 = 53
+export const KMARK_DETAIL_LABEL: u32 = 54
+export const KMARK_DETAIL_NAME: u32 = 55
+
+// What ALIGN is.
+export const KMARK_ALIGN_NONE: i32 = 0
+export const KMARK_ALIGN_LEFT: i32 = 1
+export const KMARK_ALIGN_CENTER: i32 = 2
+export const KMARK_ALIGN_RIGHT: i32 = 3
+
+// A converter: its options and the last HTML it made.
+struct Kmark {
+    options: kmark::Options,
+    html_options: kmark::HtmlOptions,
+    html: String = "",
+}
+
+// Makes a converter, which `kmark_free` frees: after that its pointer must not be used. One thread at a
+// time may use a converter; threads with one each need no lock. NULL where a comment doesn't allow it
+// ends the process with a message, except as a text of length 0.
+// Returns NULL if `options` has a bit that this version doesn't know.
+export fn kmark_new(options: u64) ?Kmark {
+    if (options & ~ALL_OPTIONS) != 0 {
+        return null
+    }
+    return Kmark{
+        options: kmark::Options{
+            collapse_whitespace: has(options, KMARK_OPTION_COLLAPSE_WHITESPACE),
+            permissive_atx_headings: has(options, KMARK_OPTION_PERMISSIVE_HEADINGS),
+            permissive_url_autolinks: has(options, KMARK_OPTION_URL_AUTOLINKS),
+            permissive_email_autolinks: has(options, KMARK_OPTION_EMAIL_AUTOLINKS),
+            permissive_www_autolinks: has(options, KMARK_OPTION_WWW_AUTOLINKS),
+            indented_code_blocks: !has(options, KMARK_OPTION_NO_INDENTED_CODE),
+            html_blocks: !has(options, KMARK_OPTION_NO_HTML_BLOCKS),
+            html_spans: !has(options, KMARK_OPTION_NO_HTML_SPANS),
+            tables: has(options, KMARK_OPTION_TABLES),
+            strikethrough: has(options, KMARK_OPTION_STRIKETHROUGH),
+            task_lists: has(options, KMARK_OPTION_TASK_LISTS),
+            latex_math: has(options, KMARK_OPTION_MATH),
+            wiki_links: has(options, KMARK_OPTION_WIKI_LINKS),
+            underline: has(options, KMARK_OPTION_UNDERLINE),
+            hard_soft_breaks: has(options, KMARK_OPTION_HARD_BREAKS),
+            spoilers: has(options, KMARK_OPTION_SPOILERS),
+            superscripts: has(options, KMARK_OPTION_SUPERSCRIPTS),
+            subscripts: has(options, KMARK_OPTION_SUBSCRIPTS),
+            admonitions: has(options, KMARK_OPTION_ADMONITIONS),
+            footnotes: has(options, KMARK_OPTION_FOOTNOTES),
+            highlight: has(options, KMARK_OPTION_HIGHLIGHT),
+            preserve_blank_lines: has(options, KMARK_OPTION_BLANK_LINES),
+            insert: has(options, KMARK_OPTION_INSERT),
+        },
+        html_options: kmark::HtmlOptions{
+            verbatim_entities: has(options, KMARK_OPTION_VERBATIM_ENTITIES),
+            skip_utf8_bom: has(options, KMARK_OPTION_SKIP_BOM),
+            xhtml: has(options, KMARK_OPTION_XHTML),
+        },
+        ..
+    }
+}
+
+fn has(options: u64, option: u64) bool {
+    return (options & option) != 0
+}
+
+export fn kmark_free(k: own ?Kmark) {}
+
+// Converts the Markdown and keeps the HTML in `k`, in place of the last. Returns the HTML's length,
+// or KMARK_ERROR_TOO_LARGE.
+export fn kmark_html(k: mut Kmark, markdown: String) i64 {
+    k.html = ""
+    if is_too_large(markdown) {
+        return i64(KMARK_ERROR_TOO_LARGE)
+    }
+    k.html = kmark::to_html(markdown, k.options, k.html_options)
+    return i64(k.html.len())
+}
+
+// Copies the HTML into `buf`, as much of it as `buf_size` bytes hold, without a NUL at the end.
+// Returns the length of the whole. `buf` may be NULL if `buf_size` is 0.
+export fn kmark_text(k: Kmark, buf: ?AnyPtr, buf_size: usize) usize {
+    return copy_out(k.html, buf, buf_size)
+}
+
+fn copy_out(text: String, buf: ?AnyPtr, buf_size: usize) usize {
+    let n: usize = math::min(text.len(), buf_size)
+    ptr::copy(buf, text.bytes()[0..<n])
+    return text.len()
+}
+
+// Block offsets have 32 bits.
+fn is_too_large(markdown: String) bool {
+    return markdown.len() > usize(u32.MAX)
+}
+
+// What a block or a span has beside its kind. It lasts until the callback returns.
+enum KmarkDetail {
+    None,
+    Block {
+        block: kmark::Block,
+    },
+    Span {
+        span: kmark::Span,
+    },
+}
+
+// Sends the document to `on_event` in order, as (ctx, event, kind, detail, text, text_len). The text
+// isn't NUL-terminated; it and the detail last until `on_event` returns. That is 0 to go on, or a number
+// above 0 to stop. `on_event` may not use `k`, nor leave by `longjmp` or an exception.
+// Returns 0, what `on_event` returned to stop, or KMARK_ERROR_TOO_LARGE.
+export fn kmark_parse(
+    k: Kmark,
+    markdown: String,
+    on_event: export fn(?AnyPtr, u32, u32, KmarkDetail, String) i32,
+    ctx: ?AnyPtr,
+) i32 {
+    if is_too_large(markdown) {
+        return KMARK_ERROR_TOO_LARGE
+    }
+    let events = Events{
+        on_event: on_event,
+        ctx: ctx,
+        decoder: kmark::HtmlRenderer.new(kmark::HtmlOptions{ .. }),
+        ..
+    }
+    var parser = kmark::Parser<Events>.new(k.options, own events)
+    if parser->parse(k.document(markdown)).error != null {
+        return parser.handler.answer
+    }
+    return 0
+}
+
+fn (k: Kmark).document(markdown: String) String in markdown {
+    if k.html_options.skip_utf8_bom {
+        return markdown.trim_prefix("\u{FEFF}")
+    }
+    return markdown
+}
+
+// Returns -1 if there is no such detail.
+export fn kmark_detail_number(detail: KmarkDetail, which: u32) i64 {
+    let number: ?i64 = detail.number(which)
+    if number == null {
+        return -1
+    }
+    return number
+}
+
+// Copies a text as `kmark_text` does, its entities and escapes decoded. Returns 0 if there is none.
+export fn kmark_detail_text(detail: KmarkDetail, which: u32, buf: ?AnyPtr, buf_size: usize) usize {
+    if which == KMARK_DETAIL_NAME {
+        return copy_out(detail.name(), buf, buf_size)
+    }
+    let attribute: ?kmark::Attribute = detail.text(which)
+    if attribute == null || attribute.is_empty() {
+        return 0
+    }
+    var text = ""
+    var decoder: ?kmark::HtmlRenderer = null
+    for piece in attribute.pieces() {
+        match piece.kind {
+            kmark::TextKind.Entity => {
+                if decoder == null {
+                    decoder = kmark::HtmlRenderer.new(kmark::HtmlOptions{ .. })
+                }
+                text->append(decode(mut decoder, piece.text))
+            }
+            kmark::TextKind.Nul => text->append("\u{FFFD}")
+            _ => text->append(piece.text)
+        }
+    }
+    return copy_out(text, buf, buf_size)
+}

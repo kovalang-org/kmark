@@ -1,0 +1,114 @@
+import std::testing
+
+test "code spans take one space at each side and line endings as spaces" {
+    testing::expect(
+        to_html("`` a`b `` `  ` ` a` `\nb \nc\n`", COMMONMARK, HtmlOptions{ .. })
+        == "<p><code>a`b</code> <code>  </code> <code> a</code> <code>b  c</code></p>\n",
+    )
+    testing::expect(
+        to_html("`a\n b  \n c`", COMMONMARK, HtmlOptions{ .. }) == "<p><code>a b   c</code></p>\n",
+    )
+}
+
+test "backticks without a closer are text" {
+    testing::expect(
+        to_html("``a` `b``", COMMONMARK, HtmlOptions{ .. }) == "<p><code>a` `b</code></p>\n",
+    )
+    testing::expect(
+        to_html(
+            "`````````````````````````````````a`````````````````````````````````",
+            COMMONMARK,
+            HtmlOptions{ .. },
+        )
+        == "<p>`````````````````````````````````a`````````````````````````````````</p>\n",
+    )
+}
+
+test "an escape before a letter or at the end is a backslash" {
+    testing::expect(to_html("\\* \\a \\", COMMONMARK, HtmlOptions{ .. }) == "<p>* \\a \\</p>\n")
+    testing::expect(to_html("a\\\nb", COMMONMARK, HtmlOptions{ .. }) == "<p>a<br>\nb</p>\n")
+}
+
+test "emphasis looks at what is next to it" {
+    testing::expect(
+        to_html("a_b_c a*b*c * a* *a *", COMMONMARK, HtmlOptions{ .. })
+        == "<p>a_b_c a<em>b</em>c * a* *a *</p>\n",
+    )
+    testing::expect(
+        to_html("*(a)*b _(a)_b", COMMONMARK, HtmlOptions{ .. }) == "<p>*(a)*b _(a)_b</p>\n",
+    )
+    testing::expect(
+        to_html("\xC2\xA0*a\xC2\xA0* \xA0*b*\xA0", COMMONMARK, HtmlOptions{ .. })
+        == "<p>\xC2\xA0<em>a\xC2\xA0* \xA0</em>b*\xA0</p>\n",
+    )
+    testing::expect(
+        to_html("\xE2\x80\x9Ca\xE2\x80\x9D*b*", COMMONMARK, HtmlOptions{ .. })
+        == "<p>\xE2\x80\x9Ca\xE2\x80\x9D<em>b</em></p>\n",
+    )
+}
+
+test "the extensions' runs count only at their own size" {
+    let options = Options{
+        strikethrough: true,
+        latex_math: true,
+        spoilers: true,
+        superscripts: true,
+        subscripts: true,
+        highlight: true,
+        insert: true,
+        ..
+    }
+    testing::expect(
+        to_html("=a= ==a== ===a=== +a+ ++a++ ^a^ ^^a^^ ||a|| |a|", options, HtmlOptions{ .. })
+        == "<p>=a= <mark>a</mark> ===a=== +a+ <ins>a</ins> <sup>a</sup> ^^a^^ <x-spoiler>a</x-spoiler> |a|</p>\n",
+    )
+    testing::expect(
+        to_html("~a~ ~~a~~ ~~~a~~~ $a$ $$a$$ $$$a$$$", options, HtmlOptions{ .. })
+        == "<p><sub>a</sub> <del>a</del> ~~~a~~~ <x-equation>a</x-equation> <x-equation type=\"display\">a</x-equation> $$$a$$$</p>\n",
+    )
+    testing::expect(
+        to_html("== a== ==a == a$b$ $b$c x^2^y", options, HtmlOptions{ .. })
+        == "<p>== a== ==a == a$b$ $b$c x<sup>2</sup>y</p>\n",
+    )
+}
+
+test "runs of whitespace become one space, or nothing if they start with a tab" {
+    let options = Options{ collapse_whitespace: true, .. }
+    testing::expect(to_html("a  b \tc\td", options, HtmlOptions{ .. }) == "<p>a b cd</p>\n")
+}
+
+test "a NUL is replaced" {
+    testing::expect(to_html("a\0b", COMMONMARK, HtmlOptions{ .. }) == "<p>a\xEF\xBF\xBDb</p>\n")
+}
+
+test "a closer of the longest size is only found from the first opener" {
+    let opener: String = "`".repeat(32)
+    let marks: List<Mark> = collected("${opener} x ${opener}", COMMONMARK, false)
+    testing::expect(marks.len() == 3)
+    testing::expect(marks[0].partner == 1)
+    testing::expect(collected("${opener}` ${opener} x ${opener}", COMMONMARK, false).len() == 3)
+    testing::expect(collected("`` ${opener} x ${opener}", COMMONMARK, false).len() == 1)
+}
+
+test "a run of asterisks has room to be split" {
+    let marks: List<Mark> = collected("***a", COMMONMARK, false)
+    testing::expect(marks.len() == 4)
+    testing::expect(marks[0].can_open && !marks[0].can_close)
+    testing::expect(marks[0].size_mod_3 == 0)
+    testing::expect(marks[2].char == DUMMY)
+    testing::expect(marks[3].char == END_MARK)
+}
+
+test "pipes are marks for cells, wiki links and spoilers" {
+    let row: String = "a|b||c|||d"
+    testing::expect(collected(row, Options{ tables: true, .. }, false).len() == 1)
+    testing::expect(collected(row, Options{ tables: true, .. }, true).len() == 4)
+    testing::expect(collected(row, Options{ wiki_links: true, .. }, false).len() == 2)
+    testing::expect(collected(row, Options{ spoilers: true, .. }, false).len() == 2)
+}
+
+fn collected(text: String, options: Options, table_mode: bool) List<Mark> {
+    var context = Context.new(options, text)
+    context->collect_marks(text, [Line{ start: 0, end: text.len(), .. }], table_mode)
+    return context.marks.list.clone()
+}

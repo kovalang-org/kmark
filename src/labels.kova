@@ -1,0 +1,245 @@
+// Definitions looked up by label (md4c.c, "Hashtable (with a text label as its key)"). Labels are
+// equal if they are after case folding with each run of whitespace made one space.
+
+struct LabelTable {
+    labels: List<Label> = List<Label>.new(),
+    // Holds the ranges that are `merged`: the owner of the table may add texts of its own.
+    merged: String = "",
+    // The indexes of `labels` by bucket. Bucket `i` is from `bucket_starts[i]` to before
+    // `bucket_starts[i + 1]`, sorted so that many labels in it don't make a lookup slow.
+    order: List<usize> = List<usize>.new(),
+    bucket_starts: List<usize> = List<usize>.new(),
+}
+
+struct Label {
+    range: TextRange,
+    hash: u32,
+}
+
+const SPACE: u32 = 0x20
+const FNV1A_BASE: u32 = 2166136261
+const FNV1A_PRIME: u32 = 16777619
+
+fn fnv1a(base: u32, code_point: u32) u32 {
+    var hash: u32 = base
+    for b in u32.to_little_endian(code_point) {
+        hash = (hash ^ u32(b)) *% FNV1A_PRIME
+    }
+    return hash
+}
+
+// Whitespace at the end counts here, but not in `compare_labels`. So md4c doesn't find `[foo ]`
+// if `[foo]` is defined.
+fn hash_label(label: String) u32 {
+    var hash: u32 = FNV1A_BASE
+    var off: usize = skip_unicode_whitespace(label, 0)
+    for off < label.len() {
+        let char: DecodedChar = decode_unicode(label, off)
+        if is_unicode_whitespace(char.code_point) || is_newline(label[off]) {
+            hash = fnv1a(hash, SPACE)
+            off = skip_unicode_whitespace(label, off)
+        } else {
+            let info: FoldInfo = get_unicode_fold_info(char.code_point)
+            for i in 0..<info.count {
+                hash = fnv1a(hash, info.code_points[i])
+            }
+            off += char.size
+        }
+    }
+    return hash
+}
+
+// Reads a label's code points after folding.
+struct LabelReader {
+    off: usize,
+    // What the character before `off` became, and how much of that is read.
+    info: FoldInfo = FoldInfo{ code_points: [0, 0, 0], count: 0 },
+    read: usize = 0,
+}
+
+fn LabelReader.new(label: String) LabelReader {
+    return LabelReader{ off: skip_unicode_whitespace(label, 0), .. }
+}
+
+fn (reader: LabelReader).is_at_end(label: String) bool {
+    return reader.off >= label.len() && reader.read >= reader.info.count
+}
+
+// The next code point; spaces after the end, so that whitespace there makes no difference.
+fn (reader: mut LabelReader)->next(label: String) u32 {
+    if reader.read >= reader.info.count {
+        reader->load_fold_info(label)
+    }
+    reader.read += 1
+    return reader.info.code_points[reader.read - 1]
+}
+
+fn (reader: mut LabelReader)->load_fold_info(label: String) {
+    reader.read = 0
+    if reader.off < label.len() {
+        let char: DecodedChar = decode_unicode(label, reader.off)
+        reader.off += char.size
+        if !is_unicode_whitespace(char.code_point) {
+            reader.info = get_unicode_fold_info(char.code_point)
+            return
+        }
+    }
+    reader.info = FoldInfo{ code_points: [SPACE, 0, 0], count: 1 }
+    reader.off = skip_unicode_whitespace(label, reader.off)
+}
+
+// Less than 0 if `a` comes first, 0 if they are equal, more than 0 if `b` comes first.
+fn compare_labels(a: String, b: String) i32 {
+    if a == b {
+        return 0
+    }
+    var a_reader = LabelReader.new(a)
+    var b_reader = LabelReader.new(b)
+    for !a_reader.is_at_end(a) || !b_reader.is_at_end(b) {
+        let a_code_point: u32 = a_reader->next(a)
+        let b_code_point: u32 = b_reader->next(b)
+        if a_code_point < b_code_point {
+            return -1
+        }
+        if a_code_point > b_code_point {
+            return 1
+        }
+    }
+    return 0
+}
+
+// Returns the index of the label. A second definition of a label is kept but never found.
+fn (table: mut LabelTable)->add_label(text: String, range: TextRange) usize {
+    let source: String = range.source_in(table.merged) ?? text
+    let hash: u32 = hash_label(source[range.start..<range.end])
+    table.labels->push(Label{ range: range, hash: hash })
+    return table.labels.len() - 1
+}
+
+// Makes the labels added so far ready for `lookup`.
+fn (table: mut LabelTable)->build(text: String) {
+    let count: usize = table.labels.len()
+    let bucket_count: usize = count * 5 / 4
+    var order = List<usize>.filled(count, 0)
+    var bucket_starts = List<usize>.filled(bucket_count + 1, 0)
+    for label in table.labels {
+        bucket_starts[usize(label.hash) % bucket_count] += 1
+    }
+    var total: usize = 0
+    for start in mut bucket_starts {
+        total += start
+        start.* = total
+    }
+    // Each start is now its bucket's end, and moves down as the bucket is filled from the back.
+    for i in 0..<count {
+        let index: usize = count - 1 - i
+        let bucket: usize = usize(table.labels[index].hash) % bucket_count
+        bucket_starts[bucket] -= 1
+        order[bucket_starts[bucket]] = index
+    }
+    for bucket in 0..<bucket_count {
+        let start: usize = bucket_starts[bucket]
+        let end: usize = bucket_starts[bucket + 1]
+        // As in md4c, labels equal to the first are dropped until another comes, even if their hash
+        // differs, as that of `a` with a U+3000 after it from that of `a`: such a definition isn't found.
+        for i in (start + 1)..<end {
+            if table.compare(text, order[start], order[i]) != 0 {
+                break
+            }
+            order[i] = order[start]
+        }
+        table.sort_bucket(text, mut order[start..<end])
+    }
+    table.order = own order
+    table.bucket_starts = own bucket_starts
+}
+
+// A heap sort, since `sort_by` is much more code to compile and a bucket seldom has more than a few
+// labels. But a document can be made to fill one, so it can't be a sort in quadratic time.
+fn (table: LabelTable).sort_bucket(text: String, bucket: mut []usize) {
+    let size: usize = bucket.len()
+    for i in 0..<(size / 2) {
+        table.sift_down(text, mut bucket, size / 2 - 1 - i)
+    }
+    for i in 1..<size {
+        let last: usize = size - i
+        let largest: usize = bucket[0]
+        bucket[0] = bucket[last]
+        bucket[last] = largest
+        table.sift_down(text, mut bucket[..<last], 0)
+    }
+}
+
+// Moves the label at `index` down until none below it in the heap comes after it.
+fn (table: LabelTable).sift_down(text: String, heap: mut []usize, index: usize) {
+    let moved: usize = heap[index]
+    var i: usize = index
+    for 2 * i + 1 < heap.len() {
+        var child: usize = 2 * i + 1
+        if child + 1 < heap.len() && table.is_before(text, heap[child], heap[child + 1]) {
+            child += 1
+        }
+        if !table.is_before(text, moved, heap[child]) {
+            break
+        }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = moved
+}
+
+// `compare_labels` for the labels with the indexes `a` and `b`.
+fn (table: LabelTable).compare(text: String, a: usize, b: usize) i32 {
+    let a_range: TextRange = table.labels[a].range
+    let b_range: TextRange = table.labels[b].range
+    let a_source: String = a_range.source_in(table.merged) ?? text
+    let b_source: String = b_range.source_in(table.merged) ?? text
+    return compare_labels(
+        a_source[a_range.start..<a_range.end],
+        b_source[b_range.start..<b_range.end],
+    )
+}
+
+// The order of a bucket: by hash, then by label. Of equal ones the first defined comes first,
+// which is the one that `lookup` finds.
+fn (table: LabelTable).is_before(text: String, a: usize, b: usize) bool {
+    let a_hash: u32 = table.labels[a].hash
+    let b_hash: u32 = table.labels[b].hash
+    if a_hash != b_hash {
+        return a_hash < b_hash
+    }
+    let order: i32 = table.compare(text, a, b)
+    return order < 0 || (order == 0 && a < b)
+}
+
+// Where the label with the index `index` is in a bucket, as `compare_labels` tells it, from
+// `label` with this `hash`.
+fn (table: LabelTable).compare_to(text: String, index: usize, hash: u32, label: String) i32 {
+    let other: Label = table.labels[index]
+    if other.hash != hash {
+        if other.hash < hash {
+            return -1
+        }
+        return 1
+    }
+    let source: String = other.range.source_in(table.merged) ?? text
+    return compare_labels(source[other.range.start..<other.range.end], label)
+}
+
+fn (table: LabelTable).lookup(text: String, label: String) ?usize {
+    if table.order.len() == 0 {
+        return null
+    }
+    let hash: u32 = hash_label(label)
+    let bucket: usize = usize(hash) % (table.bucket_starts.len() - 1)
+    let entries: []usize = (
+        table.order[table.bucket_starts[bucket]..<table.bucket_starts[bucket + 1]]
+    )
+    let found: usize = entries.binary_search(fn(index: usize) bool {
+        return table.compare_to(text, index, hash, label) >= 0
+    })
+    if found == entries.len() || table.compare_to(text, entries[found], hash, label) != 0 {
+        return null
+    }
+    return entries[found]
+}

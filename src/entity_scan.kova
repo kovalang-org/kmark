@@ -1,0 +1,58 @@
+import std::ascii
+
+// Finding entities (md4c.c, "Recognizing Entity"). What they stand for is in `entity.kova`.
+
+// Each function here returns the end of what it finds at `off`, `max_end` at the latest, or null.
+
+fn scan_hex_entity_contents(text: String, off: usize, max_end: usize) ?usize {
+    var end: usize = off
+    for end < max_end && ascii::is_hex_digit(text[end]) && end - off <= 6 {
+        end += 1
+    }
+    if end == off || end - off > 6 {
+        return null
+    }
+    return end
+}
+
+fn scan_dec_entity_contents(text: String, off: usize, max_end: usize) ?usize {
+    var end: usize = off
+    for end < max_end && ascii::is_digit(text[end]) && end - off <= 7 {
+        end += 1
+    }
+    if end == off || end - off > 7 {
+        return null
+    }
+    return end
+}
+
+fn scan_named_entity_contents(text: String, off: usize, max_end: usize) ?usize {
+    if off >= max_end || !ascii::is_letter(text[off]) {
+        return null
+    }
+    var end: usize = off + 1
+    for end < max_end && is_alphanumeric(text[end]) && end - off <= 48 {
+        end += 1
+    }
+    if end - off < 2 || end - off > 48 {
+        return null
+    }
+    return end
+}
+
+// The entity that starts with the `&` at `off`. A name need not be known.
+fn scan_entity(text: String, off: usize, max_end: usize) ?usize {
+    let start: usize = off + 1
+    let end: ?usize
+    if start + 2 < max_end && text[start] == '#' && (text[start + 1] | 0x20) == 'x' {
+        end = scan_hex_entity_contents(text, start + 2, max_end)
+    } else if start + 1 < max_end && text[start] == '#' {
+        end = scan_dec_entity_contents(text, start + 1, max_end)
+    } else {
+        end = scan_named_entity_contents(text, start, max_end)
+    }
+    if end == null || end >= max_end || text[end] != ';' {
+        return null
+    }
+    return end + 1
+}
