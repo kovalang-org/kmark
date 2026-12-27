@@ -3,7 +3,7 @@ import std::ptr
 
 // Sends what the parser finds to C.
 struct Events implements kmark::Handler {
-    on_event: export fn(?AnyPtr, u32, u32, KmarkDetail, String) i32,
+    on_event: c fn(?AnyPtr, u32, u32, KmarkDetail, String) i32,
     ctx: ?AnyPtr,
     decoder: kmark::HtmlRenderer,
     // What the host's function returned last.

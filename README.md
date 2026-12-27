@@ -26,7 +26,7 @@ printf '~~Draft~~ Final\n' | kmark --github
 Each [release](https://github.com/kovalang-org/kmark/releases) has a `kmark-<version>-<platform>.tar.gz` archive with `kmark.h`, static and shared libraries and a `pkg-config` file. You can link it without installing Kova.
 
 ```sh
-v=0.1.0 p=linux-x86_64   # or linux-arm64, macos-arm64
+v=0.2.0 p=linux-x86_64   # or linux-arm64, macos-arm64
 d=kmark-$v-$p
 curl -fLO https://github.com/kovalang-org/kmark/releases/download/v$v/$d.tar.gz
 curl -fLO https://github.com/kovalang-org/kmark/releases/download/v$v/SHA256SUMS
@@ -62,10 +62,10 @@ cc -std=c11 -I"$d" main.c "$d/libkmark.a" -lm -pthread -o app
 
 ### From Kova
 
-In a Kova v0.2.0 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
+In a Kova v0.3.0 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
 
 ```sh
-kova add https://github.com/kovalang-org/kmark@0.1.0
+kova add https://github.com/kovalang-org/kmark@0.2.0
 ```
 
 ```kova
@@ -83,29 +83,29 @@ Use `html_parts` to write the HTML a piece at a time, or implement `Handler` to 
 
 ## Benchmarks
 
-Median of three runs on an AMD Ryzen 5 8600G running Linux, 24 December 2026. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
+kmark 0.2.0 with Kova 0.3.0, 27 December 2026. Median of three measurements on an AMD Ryzen 5 8600G running Linux. Wall time with 4 CPUs allowed for builds and 1 CPU for runs. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
 
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pareto-dark.svg">
-  <img src="docs/pareto-light.svg" width="640" alt="Release build and run speeds relative to md4c. Figures in the table below.">
+  <img src="docs/pareto-light.svg" width="640" alt="Release build and run speeds by wall time (4 CPUs to build, 1 CPU to run) relative to md4c. Figures in the table below.">
 </picture>
 </p>
 
 Further right means faster to build and higher means faster to run, both relative to md4c (C) on logarithmic scales.
 
-The input is [cmark's benchmark](https://github.com/commonmark/cmark): 11 MB of *Pro Git* in all its translations. Run time is the total CPU time for 25 conversions to HTML, each in a fresh process.
+The input is [cmark's benchmark](https://github.com/commonmark/cmark): 11 MB of *Pro Git* in all its translations. Run time is the total wall time for 25 conversions to HTML, each in a fresh process. All six programs passed the output check.
 
-| Program | Language | Compile time | Run time | Compile memory |
+| Program | Language | Build wall time | Run wall time | Compile memory |
 | --- | --- | ---: | ---: | ---: |
-| **kmark** | Kova | **0.10 s** (1×) | **0.33 s** (1×) | **62 MB** (1×) |
-| [bmd](https://github.com/anomalyco/blood) | Blood | 10.6 s (102×) | 0.43 s (1.28×) | 390 MB (6.27×) |
-| [md4c](https://github.com/mity/md4c) | C | 1.96 s (19×) | 0.66 s (1.97×) | 105 MB (1.68×) |
-| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) (`simd`) | Rust | 5.46 s (52×) | 0.72 s (2.16×) | 251 MB (4.04×) |
-| [md4x](https://github.com/unjs/md4x) | Zig | 8.59 s (83×) | 0.83 s (2.49×) | 243 MB (3.91×) |
-| [goldmark](https://github.com/yuin/goldmark) | Go | 1.19 s (11×) | 1.50 s (4.49×) | 96 MB (1.55×) |
+| **kmark** | Kova | **0.0796 s** (1×) | **0.335 s** (1×) | **66 MB** (1×) |
+| [bmd](https://github.com/anomalyco/blood) | Blood | 5.38 s (67.6×) | 0.432 s (1.29×) | 390 MB (5.94×) |
+| [md4c](https://github.com/mity/md4c) | C | 2.01 s (25.2×) | 0.672 s (2×) | 105 MB (1.6×) |
+| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) (`simd`) | Rust | 4.82 s (60.5×) | 0.731 s (2.18×) | 251 MB (3.82×) |
+| [md4x](https://github.com/unjs/md4x) | Zig | 7.74 s (97.2×) | 0.847 s (2.52×) | 243 MB (3.7×) |
+| [goldmark](https://github.com/yuin/goldmark) | Go | 0.567 s (7.12×) | 1.53 s (4.56×) | 96 MB (1.46×) |
 
-Times are CPU time, and lower is better; in brackets, how many times kmark's. Compile time is a clean release build, and compile memory the peak of its largest process. CMake's configure step isn't counted.
+Lower is better; in brackets, how many times kmark's. Compile time is a clean release build, and compile memory the peak of its largest process. CMake's configure step isn't counted.
 
 ## Compatibility
 
@@ -125,10 +125,10 @@ Found a bug? Open an issue with the version, your platform, the smallest input t
 
 ### Build From Source
 
-You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.2.0. From the repository root:
+You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.3.0. From the repository root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | KOVA_VERSION=0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/v0.3.0/install.sh | KOVA_VERSION=0.3.0 sh
 tools/kova build --release
 tools/kova test --release
 ```
