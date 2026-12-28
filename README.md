@@ -26,7 +26,7 @@ printf '~~Draft~~ Final\n' | kmark --github
 Each [release](https://github.com/kovalang-org/kmark/releases) has a `kmark-<version>-<platform>.tar.gz` archive with `kmark.h`, static and shared libraries and a `pkg-config` file. You can link it without installing Kova.
 
 ```sh
-v=0.2.0 p=linux-x86_64   # or linux-arm64, macos-arm64
+v=0.2.1 p=linux-x86_64   # or linux-arm64, macos-arm64
 d=kmark-$v-$p
 curl -fLO https://github.com/kovalang-org/kmark/releases/download/v$v/$d.tar.gz
 curl -fLO https://github.com/kovalang-org/kmark/releases/download/v$v/SHA256SUMS
@@ -62,10 +62,10 @@ cc -std=c11 -I"$d" main.c "$d/libkmark.a" -lm -pthread -o app
 
 ### From Kova
 
-In a Kova v0.3.0 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
+In a Kova v0.3.2 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
 
 ```sh
-kova add https://github.com/kovalang-org/kmark@0.2.0
+kova add https://github.com/kovalang-org/kmark@0.2.1
 ```
 
 ```kova
@@ -125,10 +125,10 @@ Found a bug? Open an issue with the version, your platform, the smallest input t
 
 ### Build From Source
 
-You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.3.0. From the repository root:
+You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.3.2. From the repository root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/v0.3.0/install.sh | KOVA_VERSION=0.3.0 sh
+curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/v0.3.2/install.sh | KOVA_VERSION=0.3.2 sh
 tools/kova build --release
 tools/kova test --release
 ```

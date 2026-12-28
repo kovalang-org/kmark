@@ -32,7 +32,8 @@ def entity_table(source):
     lines = [" ".join([name, *(f"{int(n):x}" for n in (first, second) if n != "0")]) for name, first, second in rows]
     return f'''// Written by tools/make-tables from md4c's src/entity.c.
 
-// The {len(rows)} named entities in byte order, one on a line: the name, then its one or two code points in hex.
+// The {len(rows)} named entities in byte order, one on a line: the name, then its one or two code points
+// in hex.
 const ENTITY_MAP: String = """
     {(chr(10) + "    ").join(lines)}
 
