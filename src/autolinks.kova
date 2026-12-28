@@ -227,7 +227,8 @@ fn (marks: Marks).scan_host_name(
 }
 
 // Where the path, query and fragment at `start` end, without the punctuation and the closing
-// brackets at the end that more likely belong to the text around. `trimmed` tells if there were any.
+// brackets at the end that more likely belong to the text around. `trimmed` tells if there were
+// any.
 struct UrlTail {
     end: usize,
     trimmed: bool,
@@ -383,8 +384,8 @@ fn (context: mut Context)->analyze_permissive_autolink(text: String, index: usiz
         }
     }
 
-    // Many candidates in one long tail would each scan it all.
-    // See https://github.com/mity/md4c/issues/464.
+    // Many candidates in one long tail would each scan it all. See
+    // https://github.com/mity/md4c/issues/464.
     if end < context.autolink_horizon {
         return
     }

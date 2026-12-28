@@ -6,8 +6,8 @@ struct References {
     table: LabelTable = LabelTable{ .. },
     // By the index of their label in `table`.
     defs: List<ReferenceDef> = List<ReferenceDef>.new(),
-    // How much text references may still copy into the output, so that a short document can't
-    // make a huge one. See https://github.com/mity/md4c/issues/238.
+    // How much text references may still copy into the output, so that a short document can't make
+    // a huge one. See https://github.com/mity/md4c/issues/238.
     max_output: usize,
 }
 
@@ -213,8 +213,8 @@ fn scan_link_title(text: String, lines: []Line, off: usize) ?LinkPart {
     return null
 }
 
-// `part.contents` or, if that takes several lines, its lines joined at the end of `merged`.
-// `lines` are those that `part` counts from.
+// `part.contents` or, if that takes several lines, its lines joined at the end of `merged`. `lines`
+// are those that `part` counts from.
 fn (part: LinkPart).merge_contents(
     text: String,
     lines: []Line,

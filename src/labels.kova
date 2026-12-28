@@ -28,8 +28,8 @@ fn fnv1a(base: u32, code_point: u32) u32 {
     return hash
 }
 
-// Whitespace at the end counts here, but not in `compare_labels`. So md4c doesn't find `[foo ]`
-// if `[foo]` is defined.
+// Whitespace at the end counts here, but not in `compare_labels`. So md4c doesn't find `[foo ]` if
+// `[foo]` is defined.
 fn hash_label(label: String) u32 {
     var hash: u32 = FNV1A_BASE
     var off: usize = skip_unicode_whitespace(label, 0)
@@ -141,7 +141,8 @@ fn (table: mut LabelTable)->build(text: String) {
         let start: usize = bucket_starts[bucket]
         let end: usize = bucket_starts[bucket + 1]
         // As in md4c, labels equal to the first are dropped until another comes, even if their hash
-        // differs, as that of `a` with a U+3000 after it from that of `a`: such a definition isn't found.
+        // differs, as that of `a` with a U+3000 after it from that of `a`: such a definition isn't
+        // found.
         for i in (start + 1)..<end {
             if table.compare(text, order[start], order[i]) != 0 {
                 break
@@ -200,8 +201,8 @@ fn (table: LabelTable).compare(text: String, a: usize, b: usize) i32 {
     )
 }
 
-// The order of a bucket: by hash, then by label. Of equal ones the first defined comes first,
-// which is the one that `lookup` finds.
+// The order of a bucket: by hash, then by label. Of equal ones the first defined comes first, which
+// is the one that `lookup` finds.
 fn (table: LabelTable).is_before(text: String, a: usize, b: usize) bool {
     let a_hash: u32 = table.labels[a].hash
     let b_hash: u32 = table.labels[b].hash
@@ -212,8 +213,8 @@ fn (table: LabelTable).is_before(text: String, a: usize, b: usize) bool {
     return order < 0 || (order == 0 && a < b)
 }
 
-// Where the label with the index `index` is in a bucket, as `compare_labels` tells it, from
-// `label` with this `hash`.
+// Where the label with the index `index` is in a bucket, as `compare_labels` tells it, from `label`
+// with this `hash`.
 fn (table: LabelTable).compare_to(text: String, index: usize, hash: u32, label: String) i32 {
     let other: Label = table.labels[index]
     if other.hash != hash {

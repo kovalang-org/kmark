@@ -343,8 +343,8 @@ fn (context: mut Context)->resolve_inline_link(
     return found.attributes
 }
 
-// If the text of a link is a plain autolink and nothing else, that is only text.
-// See https://github.com/mity/md4c/issues/152.
+// If the text of a link is a plain autolink and nothing else, that is only text. See
+// https://github.com/mity/md4c/issues/152.
 fn (marks: mut Marks)->disable_only_autolink(opener: usize, closer: usize) {
     var i: usize = opener + 1
     for i < closer && marks.list[i].char == DUMMY {
@@ -365,8 +365,8 @@ fn (marks: mut Marks)->disable_only_autolink(opener: usize, closer: usize) {
     }
 }
 
-// Resolves the `&` at `index` with the next mark if they are an entity. Any mark but a `;` would
-// be a character that no entity has.
+// Resolves the `&` at `index` with the next mark if they are an entity. Any mark but a `;` would be
+// a character that no entity has.
 fn (marks: mut Marks)->analyze_entity(text: String, index: usize) {
     let closer: Mark = marks.list[index + 1]
     if closer.char == ';' && scan_entity(text, marks.list[index].start, closer.end) != null {
@@ -401,8 +401,8 @@ fn (marks: mut Marks)->split_emphasis(index: usize, size: usize) usize {
 }
 
 // The last opener that the run `closer` can close. By CommonMark's "rule of three", if one of the
-// two can both open and close, the sum of their sizes must not be a multiple of 3 unless both
-// sizes are.
+// two can both open and close, the sum of their sizes must not be a multiple of 3 unless both sizes
+// are.
 fn (marks: Marks).find_emphasis_opener(closer: Mark) ?usize {
     var found: ?usize = null
     var found_end: usize = 0
@@ -684,8 +684,8 @@ fn (parser: mut Parser<H>)->enter_leave_autolink(text: String, opener: Mark, ent
     }
 }
 
-// Enters or leaves the spans of a run of `*` or `_`: one `Strong` for each two, and `Emphasis`,
-// on the outside, for an odd one.
+// Enters or leaves the spans of a run of `*` or `_`: one `Strong` for each two, and `Emphasis`, on
+// the outside, for an odd one.
 fn (parser: mut Parser<H>)->enter_leave_emphasis(mark: Mark) !Stopped {
     let odd: bool = mark.size() % 2 == 1
     if mark.opener {
@@ -840,8 +840,8 @@ fn (parser: mut Parser<H>)->process_inlines(text: String, lines: []Line) !Stoppe
         }
         match kind {
             TextKind.Code, TextKind.Math => {
-                // The blanks at the end of the line belong to the code, and the line ending is
-                // a space.
+                // The blanks at the end of the line belong to the code, and the line ending is a
+                // space.
                 let blanks_end: usize = skip_blanks(text, off, text.len())
                 try parser->send_text(kind, text[off..<blanks_end])
                 off = blanks_end

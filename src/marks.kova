@@ -5,8 +5,8 @@ import std::math
 //
 // `collect_marks` lists them in one pass over the text. `analyze_inlines` then goes over the list,
 // not the text, once for each precedence, skips what is already resolved, and resolves the marks
-// that turn out to be something: alone, as an escape, or in pairs. `process_inlines` sends the
-// text and, at each resolved mark, what that stands for.
+// that turn out to be something: alone, as an escape, or in pairs. `process_inlines` sends the text
+// and, at each resolved mark, what that stands for.
 
 // The `char` of a mark that is none: room to split the run of `*` or `_` before it, the later end
 // of a plain autolink, or a mark that something else has taken.
@@ -16,8 +16,8 @@ const END_MARK: u8 = 0x7F
 
 const MAX_CODE_SPAN_MARK: usize = 32
 
-// Stacks of openers in `Marks.openers`. `*` and `_` have six each: three for the runs that can
-// only open, by their size modulo 3, and three for those that can close too.
+// Stacks of openers in `Marks.openers`. `*` and `_` have six each: three for the runs that can only
+// open, by their size modulo 3, and three for those that can close too.
 const ASTERISK_OPENERS: usize = 0
 const UNDERSCORE_OPENERS: usize = 6
 const TILDE_OPENERS: usize = 12
@@ -257,8 +257,8 @@ fn (options: Options).autolink_chars() ByteSet {
 // What the search for code spans in a block has seen.
 struct CodeSpanSearch {
     // By size, from 1, where the last run of backticks was that closed nothing. With `reached_end`
-    // it says that no closer of that size is left, so that many openers don't each scan the rest
-    // of the block. They aren't cleared for the next block: what one says of a later part of the
+    // it says that no closer of that size is left, so that many openers don't each scan the rest of
+    // the block. They aren't cleared for the next block: what one says of a later part of the
     // document makes for one scan more, which clears it.
     last_closers: [MAX_CODE_SPAN_MARK]usize,
     reached_end: bool = false,

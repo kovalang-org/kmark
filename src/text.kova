@@ -3,8 +3,8 @@ import std::simd
 
 // Bytes and lines (md4c.c, "Helpers" and "Helper string manipulations").
 
-// A line of a block, without its line ending and what containers took of its start. `indent` is
-// for the lines of code and HTML: the spaces to write before it.
+// A line of a block, without its line ending and what containers took of its start. `indent` is for
+// the lines of code and HTML: the spaces to write before it.
 struct Line {
     start: usize,
     end: usize,
@@ -139,9 +139,9 @@ const BLOCK: usize = 16
 const LINE_BLOCK: usize = 32
 
 // Finds the bytes of a set a block at a time. Four ranges of bytes cover the set, and may take in
-// other bytes between its members, so `members` has the last word. A range is its first byte and the
-// distance to its last, each in every lane. They are fields, not a list, which a development build
-// would read far more slowly.
+// other bytes between its members, so `members` has the last word. A range is its first byte and
+// the distance to its last, each in every lane. They are fields, not a list, which a development
+// build would read far more slowly.
 struct ByteSearch {
     members: [256]bool,
     first_a: u8x16,

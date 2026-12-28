@@ -62,8 +62,7 @@ export c const KMARK_OPTION_VERBATIM_ENTITIES: u64 = 1 << 25
 
 const ALL_OPTIONS: u64 = (1 << 26) - 1
 
-// Errors, all negative.
-// The Markdown has 4 GiB or more.
+// Errors, all negative. The Markdown has 4 GiB or more.
 export c const KMARK_ERROR_TOO_LARGE: i32 = -1
 
 // What `event` is when `kmark_parse` calls `on_event`.
@@ -71,7 +70,8 @@ export c const KMARK_EVENT_ENTER: u32 = 1
 export c const KMARK_EVENT_LEAVE: u32 = 2
 export c const KMARK_EVENT_TEXT: u32 = 3
 
-// What `kind` is: after KMARK_EVENT_ENTER and KMARK_EVENT_LEAVE a block or a span. Beside it, its details.
+// What `kind` is: after KMARK_EVENT_ENTER and KMARK_EVENT_LEAVE a block or a span. Beside it, its
+// details.
 export c const KMARK_BLOCK_DOCUMENT: u32 = 100
 export c const KMARK_BLOCK_QUOTE: u32 = 101
 // TIGHT, MARK (`-`, `+` or `*`)
@@ -124,8 +124,8 @@ export c const KMARK_SPAN_SUBSCRIPT: u32 = 213
 export c const KMARK_SPAN_FOOTNOTE_REFERENCE: u32 = 214
 export c const KMARK_SPAN_HIGHLIGHT: u32 = 215
 
-// After KMARK_EVENT_TEXT, `kind` is one of these. Entities are decoded. The text of a break is "\n".
-// One text of code or HTML can hold several lines, or a part of one.
+// After KMARK_EVENT_TEXT, `kind` is one of these. Entities are decoded. The text of a break is
+// "\n". One text of code or HTML can hold several lines, or a part of one.
 export c const KMARK_TEXT_NORMAL: u32 = 300
 export c const KMARK_TEXT_SOFT_BREAK: u32 = 301
 export c const KMARK_TEXT_HARD_BREAK: u32 = 302
@@ -165,10 +165,10 @@ struct Kmark {
     html: String = "",
 }
 
-// Makes a converter, which `kmark_free` frees: after that its pointer must not be used. One thread at a
-// time may use a converter; threads with one each need no lock. NULL where a comment doesn't allow it
-// ends the process with a message, except as a text of length 0.
-// Returns NULL if `options` has a bit that this version doesn't know.
+// Makes a converter, which `kmark_free` frees: after that its pointer must not be used. One thread
+// at a time may use a converter; threads with one each need no lock. NULL where a comment doesn't
+// allow it ends the process with a message, except as a text of length 0. Returns NULL if `options`
+// has a bit that this version doesn't know.
 export c fn kmark_new(options: u64) ?Kmark {
     if (options & ~ALL_OPTIONS) != 0 {
         return null
@@ -253,9 +253,9 @@ enum KmarkDetail {
     },
 }
 
-// Sends the document to `on_event` in order, as (ctx, event, kind, detail, text, text_len). The text
-// isn't NUL-terminated; it and the detail last until `on_event` returns. That is 0 to go on, or a number
-// above 0 to stop. `on_event` may not use `k`, nor leave by `longjmp` or an exception.
+// Sends the document to `on_event` in order, as (ctx, event, kind, detail, text, text_len). The
+// text isn't NUL-terminated; it and the detail last until `on_event` returns. That is 0 to go on,
+// or a number above 0 to stop. `on_event` may not use `k`, nor leave by `longjmp` or an exception.
 // Returns 0, what `on_event` returned to stop, or KMARK_ERROR_TOO_LARGE.
 export c fn kmark_parse(
     k: Kmark,

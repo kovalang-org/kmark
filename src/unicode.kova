@@ -100,8 +100,8 @@ fn is_utf8_tail(b: u8) bool {
     return (b & 0xC0) == 0x80
 }
 
-// A byte that belongs to no character, as a number past all of Unicode: md4c's `char` is signed.
-// So 0xA0 alone is no U+00A0, which would be whitespace.
+// A byte that belongs to no character, as a number past all of Unicode: md4c's `char` is signed. So
+// 0xA0 alone is no U+00A0, which would be whitespace.
 fn broken_byte(b: u8) u32 {
     return 0xFFFF_FF00 | u32(b)
 }

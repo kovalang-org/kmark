@@ -1,6 +1,7 @@
 // Written by tools/make-tables from md4c's src/entity.c.
 
-// The 2125 named entities in byte order, one on a line: the name, then its one or two code points in hex.
+// The 2125 named entities in byte order, one on a line: the name, then its one or two code points
+// in hex.
 const ENTITY_MAP: String = """
     AElig c6
     AMP 26

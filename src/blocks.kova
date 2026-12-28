@@ -2,8 +2,8 @@ import std::math
 
 // Blocks (md4c.c, "Processing Block" and "Grouping Lines into Blocks").
 
-// A leaf block with its lines in `Context.lines`, the start of a container, or the end of one.
-// A document can have one for each byte or two, so it is small, and its numbers have 32 bits: more
+// A leaf block with its lines in `Context.lines`, the start of a container, or the end of one. A
+// document can have one for each byte or two, so it is small, and its numbers have 32 bits: more
 // lines than that are a panic.
 struct BlockRecord {
     kind: BlockKind,
@@ -59,8 +59,8 @@ struct Container {
     start: u32 = 0,
     mark_indent: usize,
     contents_indent: usize,
-    // Where the list starts in `Context.blocks`, and how many there were once its current item
-    // had started.
+    // Where the list starts in `Context.blocks`, and how many there were once its current item had
+    // started.
     list_block: usize = 0,
     item_block_end: usize = 0,
     item_has_content: bool = false,
@@ -373,8 +373,8 @@ fn (context: mut Context)->consume_link_reference_definitions(text: String) {
         return
     }
 
-    // The line after the definitions is no longer in a paragraph, where `---` had another
-    // meaning. See https://github.com/mity/md4c/issues/414.
+    // The line after the definitions is no longer in a paragraph, where `---` had another meaning.
+    // See https://github.com/mity/md4c/issues/414.
     let thematic_break: bool = n < lines.len() && scan_thematic_break(text, lines[n].start).found
     if thematic_break {
         n += 1

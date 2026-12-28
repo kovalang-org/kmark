@@ -541,8 +541,8 @@ fn (context: Context).find_implicit_parents_end(parents: usize) usize {
     return end
 }
 
-// Finds what `line`, starting at `start`, is and moves the containers to it. `pivot` is the
-// first line of the open block, or blank. Returns where the next line starts.
+// Finds what `line`, starting at `start`, is and moves the containers to it. `pivot` is the first
+// line of the open block, or blank. Returns where the next line starts.
 fn (context: mut Context)->analyze_line(text: String, start: usize, line: mut LineAnalysis) usize {
     let pivot_kind: LineKind = context.pivot.kind
     if (
@@ -567,9 +567,9 @@ fn (context: mut Context)->analyze_line(text: String, start: usize, line: mut Li
 
     line.kind = context->find_line_kind(text, mut progress, mut line)
 
-    // Keep the indentation of code and HTML as it is in the text, but for the part that belongs
-    // to a container or makes it code. Only what is left of a tab cut in two becomes spaces.
-    // An opening fence keeps its indentation for the lines after it.
+    // Keep the indentation of code and HTML as it is in the text, but for the part that belongs to
+    // a container or makes it code. Only what is left of a tab cut in two becomes spaces. An
+    // opening fence keeps its indentation for the lines after it.
     if line.indent > 0 {
         match line.kind {
             LineKind.IndentedCode, LineKind.Html => {
@@ -639,7 +639,8 @@ fn line_after(text: String, end: usize) usize {
 }
 
 // Does all of `analyze_line` for most lines of most documents: outside of containers, text, code or
-// blank by their first bytes. Returns where the line ends or, with nothing done for any other, null.
+// blank by their first bytes. Returns where the line ends or, with nothing done for any other,
+// null.
 fn (context: mut Context)->take_plain_line(
     text: String,
     start: usize,
@@ -691,8 +692,8 @@ fn (context: mut Context)->take_plain_line(
     return end
 }
 
-// Goes on from `progress.off`, past the marks of containers that start here, to find what the
-// line is. Also sets those fields of `line` that its kind needs.
+// Goes on from `progress.off`, past the marks of containers that start here, to find what the line
+// is. Also sets those fields of `line` that its kind needs.
 fn (context: mut Context)->find_line_kind(
     text: String,
     progress: mut LineProgress,
@@ -1039,8 +1040,8 @@ const ADMONITION_KINDS: [5]AdmonitionKind = [
     AdmonitionKind.Caution,
 ]
 
-// Moves `start` back over the blanks that the line's `indent` stands for. `line_start` is where
-// the whole line starts, `total_indent` the columns up to the old `start`.
+// Moves `start` back over the blanks that the line's `indent` stands for. `line_start` is where the
+// whole line starts, `total_indent` the columns up to the old `start`.
 fn (line: mut LineAnalysis)->restore_indentation(
     text: String,
     line_start: usize,
