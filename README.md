@@ -92,7 +92,7 @@ We measured kmark 0.2.2 with Kova 0.3.3 and bmd with Blood 0.0.26 on 29 December
 </picture>
 </p>
 
-Further right means faster to build and higher means faster to run, both relative to md4c (C) on logarithmic scales.
+Further right means faster to run and higher means faster to build, both relative to md4c (C) on logarithmic scales.
 
 The input is [cmark's benchmark](https://github.com/commonmark/cmark): 11 MB of *Pro Git* in all its translations. Run time is the total wall time for 25 conversions to HTML, each in a fresh process. All six programs passed the output check.
 
