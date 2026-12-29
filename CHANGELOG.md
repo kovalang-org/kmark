@@ -1,3 +1,7 @@
+## kmark 0.2.2
+
+Build from source with Kova 0.3.3.
+
 ## kmark 0.2.1
 
 Build from source with Kova 0.3.2.
