@@ -1,6 +1,6 @@
 # kmark
 
-**A markdown parser in pure Kova, 2.08x faster than md4c, with a C ABI.**
+**A markdown parser in pure Kova, 2.12x faster than md4c, with a C ABI.**
 
 CommonMark by default, with the same HTML as md4c on its test suites. `--github` adds tables, task lists, strikethrough, autolinks, footnotes and admonitions. Like md4c, kmark passes through raw HTML and URLs such as `javascript:`. Sanitise the output if you don't trust the input.
 
@@ -83,7 +83,7 @@ Use `html_parts` to write the HTML a piece at a time, or implement `Handler` to 
 
 ## Benchmarks
 
-We measured kmark 0.2.1 with Kova 0.3.2 on 28 December 2026 and the other programs on 27 December. Median of three measurements on an AMD Ryzen 5 8600G running Linux. Wall time with 4 CPUs allowed for builds and 1 CPU for runs. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
+We measured kmark 0.2.2 with Kova 0.3.3 and bmd with Blood 0.0.26 on 29 December 2026, and the other programs on 27 December. Median of three measurements on an AMD Ryzen 5 8600G running Linux. Wall time with 4 CPUs allowed for builds and 1 CPU for runs. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
 
 <p align="center">
 <picture>
@@ -98,12 +98,12 @@ The input is [cmark's benchmark](https://github.com/commonmark/cmark): 11 MB of 
 
 | Program | Language | Build wall time | Run wall time | Compile memory |
 | --- | --- | ---: | ---: | ---: |
-| **kmark** | Kova | **0.0691 s** (1×) | **0.323 s** (1×) | **64 MB** (1×) |
-| [bmd](https://github.com/anomalyco/blood) | Blood | 5.38 s (77.9×) | 0.432 s (1.34×) | 390 MB (6.06×) |
-| [md4c](https://github.com/mity/md4c) | C | 2.01 s (29×) | 0.672 s (2.08×) | 105 MB (1.63×) |
-| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) (`simd`) | Rust | 4.82 s (69.7×) | 0.731 s (2.26×) | 251 MB (3.89×) |
-| [md4x](https://github.com/unjs/md4x) | Zig | 7.74 s (112×) | 0.847 s (2.62×) | 243 MB (3.77×) |
-| [goldmark](https://github.com/yuin/goldmark) | Go | 0.567 s (8.21×) | 1.53 s (4.74×) | 96 MB (1.49×) |
+| **kmark** | Kova | **0.0683 s** (1×) | **0.317 s** (1×) | **63 MB** (1×) |
+| [bmd](https://github.com/anomalyco/blood) | Blood | 3.28 s (48×) | 0.431 s (1.36×) | 340 MB (5.42×) |
+| [md4c](https://github.com/mity/md4c) | C | 2.01 s (29.4×) | 0.672 s (2.12×) | 105 MB (1.67×) |
+| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) (`simd`) | Rust | 4.82 s (70.5×) | 0.731 s (2.31×) | 251 MB (3.99×) |
+| [md4x](https://github.com/unjs/md4x) | Zig | 7.74 s (113×) | 0.847 s (2.68×) | 243 MB (3.87×) |
+| [goldmark](https://github.com/yuin/goldmark) | Go | 0.567 s (8.3×) | 1.53 s (4.83×) | 96 MB (1.53×) |
 
 Lower is better; in brackets, how many times kmark's. Compile time is a clean release build, and compile memory the peak of its largest process. CMake's configure step isn't counted.
 
